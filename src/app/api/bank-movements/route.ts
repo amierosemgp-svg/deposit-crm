@@ -74,15 +74,6 @@ export async function GET(request: Request) {
     if (!scoped.length) return Response.json({ accounts: [], totals: [] });
     const ofAccounts = (column: SQL) => inList(column, scoped.map((r) => r.id));
 
-    // Active accounts, plus any account that moved money in the period: one
-    // switched off mid-day still took that day's deposits, and dropping it
-    // left the cards short of what the sheet shows. Both queries below define
-    // `movement`, so the subquery resolves in each.
-    const accountWhere: SQL[] = [
-      ofAccounts(sql`a.account_id`),
-      sql`(a.status = 'active' OR a.account_id IN (SELECT account_id FROM movement))`,
-    ];
-
     /**
      * One window clause per source, on the column that dates that movement in
      * the desk's own terms — a deposit by the day it is booked against, every-
@@ -111,118 +102,94 @@ export async function GET(request: Request) {
      * Reading the sign puts every one of them on the correct card with the
      * correct figure, and needs no cleanup of what the desk has already keyed.
      */
-    const signed = sql`
-      SELECT d.received_into_account_id AS account_id,
-             d.deposit_amount           AS delta,
-             'deposit'                  AS source,
-             d.bonus_amount             AS bonus
-        FROM deposits d
-       WHERE d.status = 'completed'
-         AND ${ofAccounts(sql`d.received_into_account_id`)}
-         AND ${window(sql`d.deposit_date`)}
-
-      UNION ALL
-      SELECT w.paid_from_account_id, -(${WITHDRAWN}), 'withdrawal', 0
-        FROM withdrawals w
-       WHERE w.status = 'paid'
-         AND ${ofAccounts(sql`w.paid_from_account_id`)}
-         AND ${window(sql`w.created_at`)}
-
-      UNION ALL
-      SELECT e.paid_from_account_id, -e.amount, 'expense', 0
-        FROM expenses e
-       WHERE ${ofAccounts(sql`e.paid_from_account_id`)}
-         AND ${window(sql`e.created_at`)}
-
-      UNION ALL
-      SELECT s.paid_from_account_id, -s.net_amount, 'salary', 0
-        FROM salary_payments s
-       WHERE s.status = 'paid'
-         AND ${ofAccounts(sql`s.paid_from_account_id`)}
-         AND ${window(sql`s.paid_at`)}
-
-      UNION ALL
-      SELECT c.account_id, -c.amount, 'clear_bank', 0
-        FROM bank_cash_outs c
-       WHERE c.reversed_at IS NULL
-         AND ${ofAccounts(sql`c.account_id`)}
-         AND ${window(sql`c.occurred_at`)}
-
-      -- A settlement or an internal move is two movements, one per end.
-      UNION ALL
-      SELECT t.from_account_id, -t.amount, 'leader_transfer', 0
-        FROM leader_transfers t
-       WHERE ${ofAccounts(sql`t.from_account_id`)} AND ${window(sql`t.created_at`)}
-      UNION ALL
-      SELECT t.to_account_id, t.amount, 'leader_transfer', 0
-        FROM leader_transfers t
-       WHERE ${ofAccounts(sql`t.to_account_id`)} AND ${window(sql`t.created_at`)}
-
-      UNION ALL
-      SELECT b.from_account_id, -b.amount, 'bank_transfer', 0
-        FROM bank_transfers b
-       WHERE b.status = 'confirmed' AND ${ofAccounts(sql`b.from_account_id`)}
-         AND ${window(sql`b.created_at`)}
-      UNION ALL
-      SELECT b.to_account_id, b.amount, 'bank_transfer', 0
-        FROM bank_transfers b
-       WHERE b.status = 'confirmed' AND ${ofAccounts(sql`b.to_account_id`)}
-         AND ${window(sql`b.created_at`)}
-    `;
-
-    const movement = sql`
-      SELECT s.account_id,
-             abs(s.delta)                                        AS amount,
-             CASE WHEN s.delta >= 0 THEN 'in' ELSE 'out' END     AS direction,
-             s.source,
-             s.bonus
-        FROM (${signed}) s
-       WHERE s.account_id IS NOT NULL
-    `;
-
-    const rows = await db.execute(sql`
-      WITH movement AS (${movement})
-      SELECT a.account_id::int                                          AS account_id,
-             a.entity_id::int                                           AS entity_id,
-             a.bank_name                                                AS bank_name,
-             a.label                                                    AS label,
-             a.role::text                                               AS role,
-             a.current_balance::float8                                  AS balance,
-             a.opening_balance::float8                                  AS opening_balance,
-             a.opening_balance_at                                       AS opening_balance_at,
-             coalesce(sum(m.amount) FILTER (WHERE m.direction = 'in'), 0)::float8   AS in_amount,
-             coalesce(sum(m.amount) FILTER (WHERE m.direction = 'out'), 0)::float8  AS out_amount,
-             count(*) FILTER (WHERE m.direction = 'in')::int            AS in_count,
-             count(*) FILTER (WHERE m.direction = 'out')::int           AS out_count
-        FROM bank_accounts a
-        LEFT JOIN movement m ON m.account_id = a.account_id
-       WHERE ${all(accountWhere)}
-       GROUP BY a.account_id, a.entity_id, a.bank_name, a.label, a.role,
-                a.current_balance, a.opening_balance, a.opening_balance_at
-    `);
-
     /**
-     * The same movements totalled by source. Restricted to the accounts the
-     * user can see through the same join, so the breakdown always adds up to
-     * the two cards beside it rather than quietly counting a wider set.
+     * Each source is folded to one row per account, source and direction
+     * before the union, so the union carries a few hundred rows rather than
+     * every deposit in the month. A month at 840k deposits took two full scans
+     * when the cards and the breakdown each read the movements; now one pass
+     * answers both, and the split happens below.
      */
-    const totals = await db.execute(sql`
-      WITH movement AS (${movement})
-      SELECT m.source                                  AS source,
-             m.direction                               AS direction,
-             count(*)::int                             AS count,
-             coalesce(sum(m.amount), 0)::float8        AS amount,
-             coalesce(sum(m.bonus), 0)::float8         AS bonus
-        FROM movement m
-        JOIN bank_accounts a ON a.account_id = m.account_id
-       WHERE ${all(accountWhere)}
-       GROUP BY m.source, m.direction
-    `);
+    const leg = (account: SQL, delta: SQL, source: string, bonus: SQL, table: SQL, where: SQL) => sql`
+      SELECT ${account} AS account_id,
+             (${delta}) >= 0 AS inward,
+             ${source}::text AS source,
+             count(*)::int AS n,
+             coalesce(sum(abs(${delta})), 0)::float8 AS amount,
+             coalesce(sum(${bonus}), 0)::float8 AS bonus
+        FROM ${table}
+       WHERE ${where} AND ${account} IS NOT NULL
+       GROUP BY 1, 2`;
 
-    return Response.json({
-      accounts: rows.rows ?? rows,
-      totals: totals.rows ?? totals,
-    });
+    const legs = [
+      leg(sql`d.received_into_account_id`, sql`d.deposit_amount`, "deposit", sql`d.bonus_amount`, sql`deposits d`,
+        sql`d.status = 'completed' AND ${ofAccounts(sql`d.received_into_account_id`)} AND ${window(sql`d.deposit_date`)}`),
+      leg(sql`w.paid_from_account_id`, sql`-(${WITHDRAWN})`, "withdrawal", sql`0`, sql`withdrawals w`,
+        sql`w.status = 'paid' AND ${ofAccounts(sql`w.paid_from_account_id`)} AND ${window(sql`w.created_at`)}`),
+      leg(sql`e.paid_from_account_id`, sql`-e.amount`, "expense", sql`0`, sql`expenses e`,
+        sql`${ofAccounts(sql`e.paid_from_account_id`)} AND ${window(sql`e.created_at`)}`),
+      leg(sql`s.paid_from_account_id`, sql`-s.net_amount`, "salary", sql`0`, sql`salary_payments s`,
+        sql`s.status = 'paid' AND ${ofAccounts(sql`s.paid_from_account_id`)} AND ${window(sql`s.paid_at`)}`),
+      leg(sql`c.account_id`, sql`-c.amount`, "clear_bank", sql`0`, sql`bank_cash_outs c`,
+        sql`c.reversed_at IS NULL AND ${ofAccounts(sql`c.account_id`)} AND ${window(sql`c.occurred_at`)}`),
+      // A settlement or an internal move is two movements, one per end.
+      leg(sql`t.from_account_id`, sql`-t.amount`, "leader_transfer", sql`0`, sql`leader_transfers t`,
+        sql`${ofAccounts(sql`t.from_account_id`)} AND ${window(sql`t.created_at`)}`),
+      leg(sql`t.to_account_id`, sql`t.amount`, "leader_transfer", sql`0`, sql`leader_transfers t`,
+        sql`${ofAccounts(sql`t.to_account_id`)} AND ${window(sql`t.created_at`)}`),
+      leg(sql`b.from_account_id`, sql`-b.amount`, "bank_transfer", sql`0`, sql`bank_transfers b`,
+        sql`b.status = 'confirmed' AND ${ofAccounts(sql`b.from_account_id`)} AND ${window(sql`b.created_at`)}`),
+      leg(sql`b.to_account_id`, sql`b.amount`, "bank_transfer", sql`0`, sql`bank_transfers b`,
+        sql`b.status = 'confirmed' AND ${ofAccounts(sql`b.to_account_id`)} AND ${window(sql`b.created_at`)}`),
+    ];
+
+    const [moved, accounts] = await Promise.all([
+      db.execute(sql.join(legs, sql` UNION ALL `)),
+      db.execute(sql`
+        SELECT a.account_id::int              AS account_id,
+               a.entity_id::int               AS entity_id,
+               a.bank_name                    AS bank_name,
+               a.label                        AS label,
+               a.role::text                   AS role,
+               a.status::text                 AS status,
+               a.current_balance::float8      AS balance,
+               a.opening_balance::float8      AS opening_balance,
+               a.opening_balance_at           AS opening_balance_at
+          FROM bank_accounts a
+         WHERE ${ofAccounts(sql`a.account_id`)}`),
+    ]);
+
+    type Moved = { account_id: number; inward: boolean; source: string; n: number; amount: number; bonus: number };
+    type Account = {
+      account_id: number; entity_id: number; bank_name: string; label: string; role: string; status: string;
+      balance: number; opening_balance: number; opening_balance_at: string | null;
+    };
+    const movedRows = moved.rows as unknown as Moved[];
+
+    const perAccount = new Map<number, { in_amount: number; out_amount: number; in_count: number; out_count: number }>();
+    const bySource = new Map<string, { source: string; direction: "in" | "out"; count: number; amount: number; bonus: number }>();
+    for (const m of movedRows) {
+      const id = Number(m.account_id);
+      const a = perAccount.get(id) ?? { in_amount: 0, out_amount: 0, in_count: 0, out_count: 0 };
+      if (m.inward) { a.in_amount += m.amount; a.in_count += m.n; } else { a.out_amount += m.amount; a.out_count += m.n; }
+      perAccount.set(id, a);
+      const direction = m.inward ? "in" : "out";
+      const key = `${m.source}|${direction}`;
+      const t = bySource.get(key) ?? { source: m.source, direction, count: 0, amount: 0, bonus: 0 };
+      t.count += m.n; t.amount += m.amount; t.bonus += m.bonus;
+      bySource.set(key, t);
+    }
+
+    // Active accounts, plus any account that moved money in the period: one
+    // switched off mid-day still took that day's deposits, and dropping it
+    // left the cards short of what the sheet shows.
+    const rows = (accounts.rows as unknown as Account[])
+      .filter((a) => a.status === "active" || perAccount.has(a.account_id))
+      .map((a) => ({
+        ...a,
+        ...(perAccount.get(a.account_id) ?? { in_amount: 0, out_amount: 0, in_count: 0, out_count: 0 }),
+      }));
+
+    return Response.json({ accounts: rows, totals: [...bySource.values()] });
   } catch (e) {
     return authErrorResponse(e) ?? (console.error(e), jsonError("Server error", 500));
   }
