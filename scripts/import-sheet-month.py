@@ -82,6 +82,42 @@ CASINOS = {
     ),
 }
 
+# ── BEGIN September 2026 rehearsal (2026-10-26) — review before live ─────────
+# Each bank map below is an exact match of the sheet's bank code to the label
+# of one of the casino's own accounts; nothing is matched by bank name alone.
+#
+# Genting's accounts 147-151 were created by its October import (labels are the
+# bare sheet codes). Left as banks=None, a September run would create a second
+# set, so September points at the ones it has.
+CASINOS["genting"]["banks"] = {"BSN": 147, "BSN 2": 148, "CIMB": 149, "MBB": 150, "RHB": 151}
+CASINOS.update({
+    # No bank accounts in the CRM yet: created from the sheet's bank block with
+    # account_number 'TO BE CONFIRMED', the same way Genting's first import did.
+    "oceanking": dict(
+        entity=40, name="OceanKing", ref="OK", title="OceanKing",
+        banks=None,
+        label_prefix="O",
+    ),
+    "seaworld": dict(
+        entity=41, name="SeaWorld", ref="SW", title="Seaworld",
+        banks=None,
+        label_prefix="S",
+    ),
+    # BonusBear's sheet pays into CIMB 2 and CIMB, which are not among its 7
+    # accounts, so this run stops at the bank check until they are added.
+    "bonusbear": dict(
+        entity=45, name="bonusbear", ref="BB", title="BonusBear",
+        banks={"RHB 2": 67, "MBB 2-ENT": 68, "BSN 2": 69, "RHB 3": 70, "MBB 3": 71,
+               "RHB 4": 72, "BSN 3": 73},
+        label_prefix="B",
+    ),
+})
+# More casinos from a generated, reviewable JSON file (same fields as above;
+# bank maps by account id). tmp/crm-import-1026/extract/casinos.json.
+if os.environ.get("SHEET_MONTH_CASINOS"):
+    CASINOS.update(json.load(open(os.environ["SHEET_MONTH_CASINOS"], encoding="utf-8")))
+# ── END September 2026 rehearsal ─────────────────────────────────────────────
+
 # The sheet's product names → the CRM catalogue, as the Robin Hood import read
 # them. "Mega 2" is a second Mega888 kiosk, not another game.
 GAMES = {
@@ -91,6 +127,15 @@ GAMES = {
     "sport": "Sport", "Sport": "Sport", "XE88": "XE88", "3win8": "3win8",
     "Ace333": "Ace333", "918Kaya": "918Kaya", "Sky777": "Sky777", "Suncity": "Suncity",
     "Scr888": "Scr888", "4D": "4D",
+    # September 2026 sheets. "Pussy 2" is a second Pussy888 kiosk, as the app's
+    # own settings.game_aliases has it; AC is in the catalogue; Jk123 is JK123.
+    "Pussy 2": "Pussy888", "AC": "AC", "Jk123": "Joker",
+    "Live22": "Live22",   # catalogue name; Mohd and others (Part 3)
+    # Part 5 (2026-11-12, MGP team: "create the missing game"): Newtown is a new
+    # catalogue game; Winbet's Pussy888 BBC / KH are Pussy888 through the sister
+    # casinos' kiosks, aliased like "Pussy 2".
+    "Newtown": "Newtown", "NewTown": "Newtown", "NEWTOWN": "Newtown",
+    "Pussy888 BBC": "Pussy888", "Pussy888 KH": "Pussy888",
 }
 
 BANK_NAMES = {"MBB": "Maybank", "CIMB": "CIMB", "RHB": "RHB", "BSN": "BSN",
@@ -128,14 +173,20 @@ class Dater:
     listed in the report.
     """
 
-    def __init__(self, year, month, tab, fixes):
+    def __init__(self, year, month, tab, fixes, order="swapped"):
         self.year, self.month, self.tab, self.fixes = year, month, tab, fixes
+        self.order = order
         self.last = None
         self.last_time = None
 
     def raw(self, v):
         if isinstance(v, datetime.datetime):
-            return datetime.date(v.year, v.day, v.month)
+            if self.order == "ordered":
+                return datetime.date(v.year, v.month, v.day)
+            try:
+                return datetime.date(v.year, v.day, v.month)
+            except ValueError:              # a day past 12 in a swapped tab: a typo
+                return None
         s = S(v)
         if not s:
             return None
@@ -158,6 +209,14 @@ class Dater:
     def __call__(self, n, v, t):
         d = self.raw(v)
         why = None
+        # The last day of the month before, written out (31/08 at the top of a
+        # September tab): the MGP team counts these rows in this month's sales,
+        # dated as the sheet dates them (Part 5, 2026-11-12). Not a typo.
+        if d is not None and d == datetime.date(self.year, self.month, 1) - datetime.timedelta(days=1):
+            self.last = d
+            if t is not None:
+                self.last_time = t
+            return d
         if d is not None and (d.year, d.month) != (self.year, self.month):
             why, d = f"date {S(v)!r} outside the month", None
         if d is None and self.last is not None:
@@ -171,6 +230,34 @@ class Dater:
             if t is not None:
                 self.last_time = t
         return d
+
+
+def date_order(rows, col, year, month, tab, notes):
+    """
+    How one tab's real-date cells are ordered — decided per tab from the cells
+    themselves, never assumed.
+
+    Most sheets were typed d/m/y into an m/d/y Excel: days 1-12 became real
+    dates with day and month swapped (1/9 → 9 January), days 13-31 stayed text.
+    Some tabs (Archer 2, Golden Ace, IconWinOnline, Uncle Lim, Skyworld 2's
+    Deposit) hold real, correctly ordered dates for every day instead. A cell is
+    evidence for one reading when only that reading lands in the month; 9/9 fits
+    both and says nothing. A tab with evidence both ways is refused rather than
+    read cell by cell, since then a typo in either convention would be accepted
+    as the other.
+    """
+    c = collections.Counter()
+    for _, row in rows:
+        v = row[col]
+        if isinstance(v, datetime.datetime):
+            o = (v.year, v.month) == (year, month)
+            s = (v.year, v.day) == (year, month)
+            c["either" if o and s else "ordered" if o else "swapped" if s else "neither"] += 1
+    if c["ordered"] and c["swapped"]:
+        sys.exit(f"{tab}: date cells read both ways ({dict(c)}) — fix the sheet's date column first")
+    order = "ordered" if c["ordered"] else "swapped"
+    notes.append(f"{tab}: {order} (real-date cells {dict(c)})")
+    return order
 
 
 def table(tabs, name, first_label, width):
@@ -191,8 +278,10 @@ def parse(path, year, month):
     out = collections.defaultdict(list)
     fixes = out["date_fixes"]
 
-    dater = Dater(year, month, "Deposit", fixes)
-    for n, row in table(tabs, "Deposit", "Remark", 14):
+    orders = out["date_order"]
+    rows = list(table(tabs, "Deposit", "Remark", 14))
+    dater = Dater(year, month, "Deposit", fixes, date_order(rows, 2, year, month, "Deposit", orders))
+    for n, row in rows:
         remark, contact, date, time, code, login, product, pct, bank, amount, bonus, kwn, kwn_amt, _ = row
         time = read_time(time)
         code, bank, product, login = S(code).upper(), S(bank), S(product), digits(login)
@@ -208,7 +297,7 @@ def parse(path, year, month):
                    bank=bank, amount=money(D(amount)))
         if product in rc.NON_GAME_PRODUCTS:
             out["not_imported:bank sweep on the deposit tab"].append(rec)
-        elif bank.upper() == "REKEMEN":
+        elif bank.upper() in ("REKEMEN", "REKEMEND"):   # REKEMEND: spelling in Uncle Lim / Mohd / Mohd 2
             out["not_imported:referral (REKEMEN)"].append(rec)
         elif bank.upper() == "ID TO ID":
             out["not_imported:ID TO ID transfer leg"].append(rec)
@@ -217,12 +306,19 @@ def parse(path, year, month):
         else:
             out["deposits"].append(rec)
 
-    dater = Dater(year, month, "Withdrawal", fixes)
-    for n, row in table(tabs, "Withdrawal", "Date", 9):
+    rows = list(table(tabs, "Withdrawal", "Date", 9))
+    dater = Dater(year, month, "Withdrawal", fixes, date_order(rows, 0, year, month, "Withdrawal", orders))
+    for n, row in rows:
         date, time, code, login, product, bank, amount, holder, account = row
         time = read_time(time)
         code, product, bank = S(code).upper(), S(product), S(bank)
         if not product:
+            # Was skipped silently; a row with money but no product (Royal Club rows 77-78:
+            # product on one line, bank on the next) is now reported instead.
+            if D(amount):
+                out["not_imported:withdrawal with no product"].append(dict(
+                    row=n, day=None, code=code, login=digits(login), product="", bank=bank,
+                    amount=money(D(amount)), holder=S(holder), account=digits(account)))
             continue
         date = dater(n, date, time)
         if date is None:
@@ -237,11 +333,14 @@ def parse(path, year, month):
         else:
             out["withdrawals"].append(rec)
 
-    dater = Dater(year, month, "Free Credit", fixes)
+    rows = list(table(tabs, "Free Credit", "Date", 9))
+    dater = Dater(year, month, "Free Credit", fixes, date_order(rows, 0, year, month, "Free Credit", orders))
     marked = False
     fcs = []
-    for n, row in table(tabs, "Free Credit", "Date", 8):
-        date, time, code, login, product, amount, r1, r2 = row
+    for n, row in rows:
+        # The remark sits in G-H, or H-I where the tab has a "Free credit" /
+        # "Contact Type" column at G; reading G-I covers both.
+        date, time, code, login, product, amount, r1, r2, r3 = row
         time = read_time(time)
         code, product, login = S(code).upper(), S(product), digits(login)
         if not product and not D(amount):
@@ -251,7 +350,13 @@ def parse(path, year, month):
             out["skipped"].append(f"Free Credit row {n}: no date")
             continue
         at, timed = stamp(date, time)
-        remark = " ".join(x for x in (S(r1), S(r2)) if x)
+        remark = " ".join(x for x in (S(r1), S(r2), S(r3)) if x)
+        if not product and not login:
+            # An amount against no game and no login: a list of credits owed
+            # (BlackBullCity prefills the month's under 30/9), not one given.
+            out["not_imported:free credit with no game or login"].append(dict(
+                row=n, code=code, amount=money(D(amount))))
+            continue
         marked = marked or "✔" in remark or "❌" in remark
         fcs.append(dict(row=n, at=at, timed=timed, day=date.isoformat(), code=code, login=login,
                         product=product, amount=money(D(amount)), remark=remark))
@@ -349,6 +454,13 @@ def plan(cfg, data, state):
         for r in data[kind]:
             if r["code"] not in members:
                 out[f"not_imported:{kind[:-1].replace('_', ' ')} with a code not in the CRM"].append(r)
+            elif kind == "withdrawals" and not r["bank"]:
+                # Which account paid it is not on the sheet; not invented.
+                out["not_imported:withdrawal with no bank"].append(r)
+            elif kind == "withdrawals" and not GAMES.get(r["product"]):
+                # withdrawals.game_name is required; a product with no CRM game
+                # (Newtown) is reported rather than given one.
+                out["not_imported:withdrawal of a product with no CRM game"].append(r)
             elif r["amount"] <= 0 and kind != "deposits":
                 out[f"not_imported:{kind[:-1].replace('_', ' ')} of zero or less"].append(r)
             else:
@@ -362,9 +474,12 @@ def plan(cfg, data, state):
     return out
 
 
-def bank_map(cfg, data, state):
-    """Sheet bank code → (account_id or None to create, bank name)."""
-    used = {r["bank"] for r in data["deposits"] + data["withdrawals"]}
+def bank_map(cfg, data, state, p=None):
+    """Sheet bank code → (account_id or None to create, bank name). Only the
+    codes on rows that will be imported count (p, after plan): a junk row under
+    a code the CRM lacks is reported by plan, it doesn't stop the casino."""
+    rows = p if p is not None else data
+    used = {r["bank"] for r in rows["deposits"] + rows["withdrawals"]}
     if cfg["banks"] is not None:
         missing = used - set(cfg["banks"])
         if missing:
@@ -618,6 +733,7 @@ def report(cfg, key, data, p, create, sync_notes):
         if rs:
             ex = ", ".join(f"{r['row']}:{r['code'] or '-'}" for r in rs[:6])
             print(f"    {k[13:]:48} {len(rs):>5}  RM {tot(rs):>10}   e.g. rows {ex}")
+    print("  date columns: " + "; ".join(data["date_order"]))
     if data["date_fixes"]:
         c = collections.Counter(f.split(" row ")[0] + " — " + f.split(": ", 1)[1].split(" -> ")[0]
                                 for f in data["date_fixes"])
@@ -656,7 +772,7 @@ def main():
     data = parse(args.source, args.year, args.month)
     state = fetch_state(cfg)
     p = plan(cfg, data, state)
-    banks, create = bank_map(cfg, data, state)
+    banks, create = bank_map(cfg, data, state, p)
     sync, notes = (balance_sync(cfg, data, state, banks) if args.sync_balances else (None, []))
     report(cfg, key, data, p, create, notes)
 
