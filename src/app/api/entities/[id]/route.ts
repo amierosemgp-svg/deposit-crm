@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { entities } from "@/db/schema";
@@ -15,8 +15,11 @@ const patchSchema = z
   .object({
     name: z.string().trim().min(1).max(120).optional(),
     status: z.enum(["active", "inactive"]).optional(),
+    // Companies only, super admin only: the monthly sheet's costing and line.
+    costing_pct: z.number().min(0).max(100).optional(),
+    upline_entity_id: z.number().int().positive().nullable().optional(),
   })
-  .refine((v) => v.name !== undefined || v.status !== undefined, {
+  .refine((v) => Object.values(v).some((x) => x !== undefined), {
     message: "Nothing to update",
   });
 
@@ -61,7 +64,8 @@ function assertCanEdit(user: AuthedUser, entity: EntityRow) {
 }
 
 /**
- * PATCH /api/entities/:id — rename, or flip active/inactive.
+ * PATCH /api/entities/:id — rename, or flip active/inactive. On a company the
+ * super admin can also set its costing % and its upline company.
  * Entities are never deleted: they anchor players, bank accounts and history,
  * so retiring one means setting status = "inactive".
  * entity_type and parent_entity_id are immutable — moving a node would
@@ -92,6 +96,36 @@ export async function PATCH(
 
     if (patch.status && row.entity_type === "main_company") {
       return jsonError("The main company cannot be deactivated", 422);
+    }
+
+    if (patch.costing_pct !== undefined || patch.upline_entity_id !== undefined) {
+      if (user.role !== "super_admin") {
+        throw new AuthError(403, "Only the super admin sets costing and uplines");
+      }
+      if (row.entity_type !== "company") {
+        return jsonError("Costing and upline are set on companies only", 422);
+      }
+    }
+
+    if (patch.upline_entity_id != null) {
+      const uplineId = patch.upline_entity_id;
+      if (uplineId === entityId) return jsonError("A company cannot be its own upline", 422);
+      const [up] = await db.select().from(entities).where(eq(entities.entity_id, uplineId));
+      if (!up || up.entity_type !== "company") return jsonError("Upline must be a company", 422);
+      assertCanEdit(user, up);
+      // Walk up from the new upline: meeting this company again means a loop.
+      const chain = await db.execute(sql`
+        WITH RECURSIVE line AS (
+          SELECT entity_id, upline_entity_id, 1 AS depth FROM entities WHERE entity_id = ${uplineId}
+          UNION ALL
+          SELECT e.entity_id, e.upline_entity_id, line.depth + 1
+            FROM entities e JOIN line ON e.entity_id = line.upline_entity_id
+           WHERE line.depth < 50
+        )
+        SELECT 1 FROM line WHERE entity_id = ${entityId} LIMIT 1`);
+      if (chain.rows.length) {
+        return jsonError(`${up.name} is already below ${row.name} in its line`, 422);
+      }
     }
 
     const [updated] = await db

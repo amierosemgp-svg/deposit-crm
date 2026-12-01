@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { db as Db } from "@/db";
 import {
   DEPOSIT_COUNTS,
@@ -8,57 +8,39 @@ import {
   inBusinessDays,
   inList,
 } from "@/lib/report-sql";
-import { monthBounds, type GameFigures, type MonthlySheetData } from "@/lib/monthly-sheet";
+import {
+  FOUR_D_GAME,
+  INCENTIVE_MONTHS,
+  PROFIT_SHARE_PARTNERS,
+  monthBounds,
+  monthMinus,
+  nettOf,
+  sum,
+  type GameFigures,
+  type LineCompany,
+  type MonthlySheetData,
+} from "@/lib/monthly-sheet";
+
+type Runner = Pick<typeof Db, "execute">;
+type GameMap = Record<number, Record<string, GameFigures>>;
+
+const and = (parts: SQL[]) => sql.join(parts, sql` AND `);
 
 /**
- * The figures behind the monthly sheet for one leader and month: per casino
- * and game, deposits, bonus given away and withdrawals, plus the month's
- * expenses and salaries. Null when the leader doesn't exist.
- *
- * Same counting rules as the Win / Loss report (failed deposits and
- * points-only adjustments out, only paid withdrawals), so the two agree.
- * Takes the db handle so it can be run by hand against any database.
+ * Per company and game: deposits, bonus given away and withdrawals, for every
+ * company when `ids` is null. Same counting rules as the Win / Loss report
+ * (failed deposits and points-only adjustments out, only paid withdrawals).
  */
-export async function loadMonthlySheet(
-  runner: Pick<typeof Db, "execute">,
-  leaderId: number,
-  month: string,
-): Promise<MonthlySheetData | null> {
-  const leaderRes = await runner.execute(sql`
-    SELECT entity_id, name FROM entities
-     WHERE entity_id = ${leaderId} AND entity_type = 'leader'`);
-  const leader = leaderRes.rows[0] as { entity_id: number; name: string } | undefined;
-  if (!leader) return null;
-
-  const casinoRes = await runner.execute(sql`
-    SELECT entity_id, name FROM entities
-     WHERE parent_entity_id = ${leaderId} AND entity_type = 'company'
-     ORDER BY entity_id`);
-  const casinos = casinoRes.rows as { entity_id: number; name: string }[];
-
-  const empty: MonthlySheetData = {
-    month,
-    leader,
-    casinos,
-    games: {},
-    expenses: {},
-    salaries: {},
-  };
-  if (!casinos.length) return empty;
-
-  const ids = casinos.map((c) => c.entity_id);
-  const [from, to] = monthBounds(month);
-
-  const gameRes = await runner.execute(sql`
+async function loadGames(runner: Runner, ids: number[] | null, from: string, to: string) {
+  const only = (col: SQL) => (ids ? [inList(col, ids)] : []);
+  const res = await runner.execute(sql`
     WITH dep AS (
       SELECT d.company_entity_id                          AS casino,
              coalesce(d.selected_game, '')                AS game,
              coalesce(sum(d.deposit_amount), 0)::float8   AS deposits,
              coalesce(sum(d.bonus_amount), 0)::float8     AS bonus
         FROM deposits d
-       WHERE ${DEPOSIT_COUNTS}
-         AND ${inList(sql`d.company_entity_id`, ids)}
-         AND ${sql.join(inBusinessDays(sql`d.deposit_date`, from, to), sql` AND `)}
+       WHERE ${and([DEPOSIT_COUNTS, ...only(sql`d.company_entity_id`), ...inBusinessDays(sql`d.deposit_date`, from, to)])}
        GROUP BY 1, 2
     ), wdr AS (
       SELECT pl.company_entity_id                              AS casino,
@@ -66,9 +48,7 @@ export async function loadMonthlySheet(
              coalesce(sum(wd.credit_pulled_amount), 0)::float8 AS withdrawals
         FROM withdrawals wd
         JOIN players pl ON pl.player_id = wd.player_id
-       WHERE ${WITHDRAWAL_COUNTS}
-         AND ${inList(sql`pl.company_entity_id`, ids)}
-         AND ${sql.join(inBusinessDays(sql`wd.created_at`, from, to), sql` AND `)}
+       WHERE ${and([WITHDRAWAL_COUNTS, ...only(sql`pl.company_entity_id`), ...inBusinessDays(sql`wd.created_at`, from, to)])}
        GROUP BY 1, 2
     ), given AS (
       -- Free credit and staff-error credit: given away like a bonus.
@@ -76,9 +56,7 @@ export async function loadMonthlySheet(
              coalesce(t.game_name, '')          AS game,
              coalesce(sum(t.amount), 0)::float8 AS bonus
         FROM transactions t
-       WHERE ((${IS_FREE_CREDIT}) OR (${IS_STAFF_ERROR}))
-         AND ${inList(sql`t.entity_id`, ids)}
-         AND ${sql.join(inBusinessDays(sql`t.created_at`, from, to), sql` AND `)}
+       WHERE ${and([sql`((${IS_FREE_CREDIT}) OR (${IS_STAFF_ERROR}))`, ...only(sql`t.entity_id`), ...inBusinessDays(sql`t.created_at`, from, to)])}
        GROUP BY 1, 2
     ), keys AS (
       SELECT casino, game FROM dep
@@ -92,39 +70,142 @@ export async function loadMonthlySheet(
       FROM keys k
       LEFT JOIN dep   ON dep.casino = k.casino   AND dep.game = k.game
       LEFT JOIN wdr   ON wdr.casino = k.casino   AND wdr.game = k.game
-      LEFT JOIN given ON given.casino = k.casino AND given.game = k.game`);
+      LEFT JOIN given ON given.casino = k.casino AND given.game = k.game
+     WHERE k.casino IS NOT NULL`);
 
-  const games: MonthlySheetData["games"] = {};
-  for (const r of gameRes.rows as (GameFigures & { casino: number; game: string })[]) {
+  const games: GameMap = {};
+  for (const r of res.rows as (GameFigures & { casino: number; game: string })[]) {
     (games[r.casino] ??= {})[r.game] = {
       deposits: Number(r.deposits),
       bonus: Number(r.bonus),
       withdrawals: Number(r.withdrawals),
     };
   }
+  return games;
+}
+
+/**
+ * The figures behind the monthly sheet for one leader and month, plus what the
+ * leader bonus needs: every company's NETT (upline commission runs across
+ * lines and leaders), three months of sales, and who shares the profit.
+ * Null when the leader doesn't exist. Takes the db handle so it can be run by
+ * hand against any database.
+ */
+export async function loadMonthlySheet(
+  runner: Runner,
+  leaderId: number,
+  month: string,
+): Promise<MonthlySheetData | null> {
+  const leaderRes = await runner.execute(sql`
+    SELECT entity_id, name FROM entities
+     WHERE entity_id = ${leaderId} AND entity_type = 'leader'`);
+  const leader = leaderRes.rows[0] as { entity_id: number; name: string } | undefined;
+  if (!leader) return null;
+
+  const companyRes = await runner.execute(sql`
+    SELECT entity_id, name, parent_entity_id,
+           costing_pct::float8 AS costing_pct, upline_entity_id
+      FROM entities
+     WHERE entity_type = 'company'
+     ORDER BY entity_id`);
+  const companies = (
+    companyRes.rows as {
+      entity_id: number;
+      name: string;
+      parent_entity_id: number | null;
+      costing_pct: number;
+      upline_entity_id: number | null;
+    }[]
+  ).map((c) => ({ ...c, costing_pct: Number(c.costing_pct) }));
+  const casinos = companies
+    .filter((c) => c.parent_entity_id === leaderId)
+    .map(({ entity_id, name, costing_pct, upline_entity_id }) => ({
+      entity_id,
+      name,
+      costing_pct,
+      upline_entity_id,
+    }));
+
+  const peopleRes = await runner.execute(sql`
+    SELECT full_name FROM users
+     WHERE status = 'active'
+       AND ((role = 'company_leader' AND entity_id = ${leaderId})
+            OR lower(username) IN (${sql.join(PROFIT_SHARE_PARTNERS.map((u) => sql`${u}`), sql`, `)}))
+     ORDER BY role <> 'company_leader', user_id`);
+  const shareholders = (peopleRes.rows as { full_name: string }[]).map((r) => r.full_name);
+
+  const [from, to] = monthBounds(month);
+  const allGames = await loadGames(runner, null, from, to);
 
   const expRes = await runner.execute(sql`
     SELECT e.company_entity_id AS casino, e.category::text AS category,
            coalesce(sum(e.amount), 0)::float8 AS amount
       FROM expenses e
-     WHERE ${inList(sql`e.company_entity_id`, ids)}
-       AND ${sql.join(inBusinessDays(sql`e.expense_date`, from, to), sql` AND `)}
+     WHERE e.company_entity_id IS NOT NULL
+       AND ${and(inBusinessDays(sql`e.expense_date`, from, to))}
      GROUP BY 1, 2`);
-  const expenses: MonthlySheetData["expenses"] = {};
+  const allExpenses: MonthlySheetData["expenses"] = {};
   for (const r of expRes.rows as { casino: number; category: string; amount: number }[]) {
-    (expenses[r.casino] ??= {})[r.category] = Number(r.amount);
+    (allExpenses[r.casino] ??= {})[r.category] = Number(r.amount);
   }
 
   const salRes = await runner.execute(sql`
     SELECT s.company_entity_id AS casino, coalesce(sum(s.net_amount), 0)::float8 AS amount
       FROM salary_payments s
      WHERE s.status = 'paid' AND s.period_month = ${month}
-       AND ${inList(sql`s.company_entity_id`, ids)}
      GROUP BY 1`);
-  const salaries: MonthlySheetData["salaries"] = {};
+  const allSalaries: MonthlySheetData["salaries"] = {};
   for (const r of salRes.rows as { casino: number; amount: number }[]) {
-    salaries[r.casino] = Number(r.amount);
+    allSalaries[r.casino] = Number(r.amount);
   }
 
-  return { ...empty, games, expenses, salaries };
+  // Every company's NETT, by the same formula the sheet's last line uses.
+  const line: LineCompany[] = companies.map((c) => {
+    const g = Object.entries(allGames[c.entity_id] ?? {});
+    const slots = g.filter(([name]) => name !== FOUR_D_GAME).map(([, f]) => f);
+    const fourD = allGames[c.entity_id]?.[FOUR_D_GAME];
+    const exp = allExpenses[c.entity_id] ?? {};
+    return {
+      entity_id: c.entity_id,
+      name: c.name,
+      upline_entity_id: c.upline_entity_id,
+      nett: nettOf({
+        credit: sum(slots.map((f) => f.deposits + f.bonus - f.withdrawals)),
+        given: sum(slots.map((f) => f.bonus)),
+        fourDCredit: fourD?.deposits ?? 0,
+        fourDWin: fourD?.withdrawals ?? 0,
+        bankCharge: exp.bank_charge ?? 0,
+        costs:
+          sum(Object.entries(exp).filter(([k]) => k !== "bank_charge").map(([, v]) => v)) +
+          (allSalaries[c.entity_id] ?? 0),
+        costingPct: c.costing_pct,
+      }),
+    };
+  });
+
+  const ids = casinos.map((c) => c.entity_id);
+  const pick = <T,>(all: Record<number, T>) =>
+    Object.fromEntries(ids.filter((id) => id in all).map((id) => [id, all[id]])) as Record<number, T>;
+
+  // Sales over this month and the two before, for the incentive tier.
+  const sales3m: MonthlySheetData["sales3m"] = {};
+  if (ids.length) {
+    const [from3] = monthBounds(monthMinus(month, INCENTIVE_MONTHS - 1));
+    const g3 = await loadGames(runner, ids, from3, to);
+    for (const id of ids) {
+      sales3m[id] = sum(Object.values(g3[id] ?? {}).map((f) => f.deposits - f.withdrawals));
+    }
+  }
+
+  return {
+    month,
+    leader,
+    casinos,
+    games: pick(allGames),
+    expenses: pick(allExpenses),
+    salaries: pick(allSalaries),
+    sales3m,
+    line,
+    shareholders,
+  };
 }

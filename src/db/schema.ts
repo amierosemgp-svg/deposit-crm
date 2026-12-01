@@ -249,6 +249,18 @@ export const entities = pgTable("entities", {
   created_at: timestamp("created_at", { withTimezone: true, mode: "string" })
     .notNull()
     .defaultNow(),
+  /**
+   * Companies only: the provider costing taken off credit on the monthly
+   * sheet. 16% for most; some run at 20%. See migrations/2026-12-02-*.
+   */
+  costing_pct: numeric("costing_pct", { precision: 5, scale: 2, mode: "number" })
+    .notNull()
+    .default(16),
+  /**
+   * Companies only: the company this one branched out of. Every company above
+   * takes 0.8% of a downline's monthly net (lib/monthly-sheet). Null = top.
+   */
+  upline_entity_id: integer("upline_entity_id"),
 });
 
 export const users = pgTable("users", {
