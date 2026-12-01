@@ -18,6 +18,7 @@ import {
   Network,
   Percent,
   type LucideIcon,
+  Sheet,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useStore } from "@/lib/store";
@@ -98,11 +99,20 @@ const NAV: NavGroup[] = [
   {
     // Built from the report catalogue, so a new report shows up here on its own.
     label: "Reports",
-    items: REPORT_DEFS.map((r) => ({
-      href: `/reports/${r.id}`,
-      label: r.shortTitle,
-      icon: r.icon,
-    })),
+    items: [
+      ...REPORT_DEFS.map((r) => ({
+        href: `/reports/${r.id}`,
+        label: r.shortTitle,
+        icon: r.icon,
+      })),
+      // The boss's close sheet, rebuilt from the CRM to hold against his own.
+      {
+        href: "/monthly-sheet",
+        label: "Monthly Sheet",
+        icon: Sheet,
+        roles: ["super_admin"],
+      },
+    ],
   },
   {
     label: "System",
