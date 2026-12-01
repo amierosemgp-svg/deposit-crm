@@ -14,6 +14,7 @@ import { SheetGrid, type SheetColumn, type SheetRow } from "@/components/sheet/s
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { DateRangeControl, useDateRange } from "@/components/date-range-control";
 import { useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { parseSheetDate, todaySheetDate, useEntryDock, type Parsed } from "./entry-dock";
@@ -85,6 +86,7 @@ export function LeaveSheet() {
   const [selectedIds, setSelectedIds] = useState<(string | number)[]>([]);
   const [selectedDrafts, setSelectedDrafts] = useState<number[]>([]);
   const [search, setSearch] = useState("");
+  const { preset, range, applyPreset, setRangeEdge } = useDateRange("this_month");
   const [statusFilter, setStatusFilter] = useState<Set<string>>(() => new Set(["active"]));
   const [voiding, setVoiding] = useState<StaffLeave | null>(null);
   const [profileFor, setProfileFor] = useState<number | null>(null);
@@ -240,6 +242,9 @@ export function LeaveSheet() {
       (data?.leaves ?? [])
         .filter((l) => companyInScope(l.company_entity_id))
         .filter((l) => statusFilter.size === 0 || statusFilter.has(l.status))
+        // A leave shows in any range it overlaps, so one spanning the 1st
+        // still shows in both months.
+        .filter((l) => (!range.to || l.from_day <= range.to) && (!range.from || l.to_day >= range.from))
         .slice()
         .sort((a, b) => a.from_day.localeCompare(b.from_day))
         .map((l): SheetRow => {
@@ -257,7 +262,7 @@ export function LeaveSheet() {
           return { id: l.leave_id, tone: l.status === "void" ? "muted" : l.notified ? "default" : "warning", cells };
         })
         .filter((r) => !q || r.cells.some((c) => c.toLowerCase().includes(q))),
-    [data, companyInScope, statusFilter, nameOf, entityName, q],
+    [data, companyInScope, statusFilter, nameOf, entityName, q, range],
   );
 
   // The CS behind the selection, saved rows and NEW ENTRIES rows alike —
@@ -292,6 +297,7 @@ export function LeaveSheet() {
             placeholder="Search rows…"
             className="h-8 w-52 text-[13px]"
           />
+          <DateRangeControl preset={preset} range={range} onPreset={applyPreset} onEdge={setRangeEdge} />
           <div className="flex items-center gap-1" role="group" aria-label="Status">
             {STATUS_PILLS.map(([v, label]) => {
               const on = statusFilter.has(v);

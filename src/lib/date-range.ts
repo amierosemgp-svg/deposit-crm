@@ -36,7 +36,7 @@ export function ymd(d: Date): string {
 
 /** The calendar day an ISO instant falls on, in local time. */
 export function localYmd(iso: string): string {
-  return ymd(new Date(iso));
+  return ymd(new Date(instantMs(iso)));
 }
 
 export function presetRange(preset: RangePreset, now = new Date()): DateRange {
@@ -95,4 +95,26 @@ export function rangeLabel(r: DateRange): string {
   if (sameMonth) return `${fmt(r.from, { day: "numeric" })}–${fmt(r.to, full)}`;
   if (sameYear) return `${fmt(r.from, { day: "numeric", month: "short" })} – ${fmt(r.to, full)}`;
   return `${fmt(r.from, full)} – ${fmt(r.to, full)}`;
+}
+
+/**
+ * An instant as epoch ms, whichever way it was spelt. Rows reach the browser
+ * in two spellings of the same instant — Postgres text from the store
+ * ("2026-11-12 07:06:49.957+00") and JSON from the range fetch
+ * ("2026-11-12T07:06:49.957+00:00") — so comparing them as strings put every
+ * space-spelt row ahead of the T-spelt rows of the same UTC day: a 12/11
+ * 1am deposit sorted above 11/11 afternoon. Sort on this instead.
+ */
+export function instantMs(s: string | null | undefined): number {
+  if (!s) return 0;
+  const t = Date.parse(s);
+  if (!Number.isNaN(t)) return t;
+  const iso = s.replace(" ", "T").replace(/([+-]\d\d)$/, "$1:00");
+  const u = Date.parse(iso);
+  return Number.isNaN(u) ? 0 : u;
+}
+
+/** Oldest first, by the instant — never by the string. */
+export function byInstant(a: string | null | undefined, b: string | null | undefined): number {
+  return instantMs(a) - instantMs(b);
 }

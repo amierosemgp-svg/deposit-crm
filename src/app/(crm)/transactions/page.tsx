@@ -96,14 +96,8 @@ import {
   type Withdrawal,
 } from "@/lib/types";
 import type { RebateLiveStatus, RebatePayoutLedgerRow } from "@/lib/rebates";
-import {
-  RANGE_PRESETS,
-  inRange,
-  presetRange,
-  rangeLabel,
-  type DateRange,
-  type RangePreset,
-} from "@/lib/date-range";
+import { byInstant, inRange } from "@/lib/date-range";
+import { DateRangeControl, useDateRange } from "@/components/date-range-control";
 
 /** Ids, per sheet, of the rows a live staff penalty names. */
 type StaffErrorFlags = { deposit: Set<number>; withdrawal: Set<number>; free_credit: Set<number> };
@@ -801,16 +795,7 @@ export default function TransactionsPage() {
     if (staffTab === null) void loadStaffErrorFlags();
   }, [staffTab, loadStaffErrorFlags]);
   // Date range over the sheet: a quick preset, or custom from/to days.
-  const [preset, setPreset] = useState<RangePreset | "custom">("this_month");
-  const [range, setRange] = useState<DateRange>(() => presetRange("this_month"));
-  const applyPreset = useCallback((key: RangePreset) => {
-    setPreset(key);
-    setRange(presetRange(key));
-  }, []);
-  const setRangeEdge = useCallback((edge: "from" | "to", value: string) => {
-    setPreset("custom");
-    setRange((r) => ({ ...r, [edge]: value || null }));
-  }, []);
+  const { preset, range, applyPreset, setRangeEdge } = useDateRange("this_month");
   /**
    * Deposits and withdrawals for the range on screen.
    *
@@ -1959,7 +1944,7 @@ export default function TransactionsPage() {
       .filter((d) => d.company_entity_id === null || companyInScope(d.company_entity_id))
       .filter((d) => inRange(d.deposit_date, range))
       .filter((d) => statusFilters.size === 0 || statusFilters.has(d.status))
-      .sort((a, b) => a.deposit_date.localeCompare(b.deposit_date))
+      .sort((a, b) => byInstant(a.deposit_date, b.deposit_date))
       .map((d) => {
         const p = d.player_id ? playerById.get(d.player_id) : undefined;
         const pct = d.bonus_percentage;
@@ -2006,7 +1991,7 @@ export default function TransactionsPage() {
       })
       .filter((w) => inRange(w.created_at, range))
       .filter((w) => statusFilters.size === 0 || statusFilters.has(w.status))
-      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .sort((a, b) => byInstant(a.created_at, b.created_at))
       .map((w) => {
         const p = playerById.get(w.player_id);
         const amount =
@@ -2061,7 +2046,7 @@ export default function TransactionsPage() {
       .filter((f) => f.entity_id === null || companyInScope(f.entity_id))
       .filter((f) => inRange(f.created_at, range))
       .filter((f) => statusFilters.size === 0 || statusFilters.has(statusOf(f)))
-      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .sort((a, b) => byInstant(a.created_at, b.created_at))
       .map((f) => {
         const p = f.player_id ? playerById.get(f.player_id) : undefined;
         const transfer =
@@ -2114,7 +2099,7 @@ export default function TransactionsPage() {
       })
       .filter((t) => inRange(t.created_at, range))
       .filter((t) => statusFilters.size === 0 || statusFilters.has(t.status))
-      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .sort((a, b) => byInstant(a.created_at, b.created_at))
       .map((t) => {
         const p = playerById.get(t.player_id);
         return {
@@ -2158,7 +2143,7 @@ export default function TransactionsPage() {
       .filter((e) => e.company_entity_id === null || companyInScope(e.company_entity_id))
       .filter((e) => inRange(e.expense_date, range))
       .filter((e) => statusFilters.size === 0 || statusFilters.has(e.category))
-      .sort((a, b) => a.expense_date.localeCompare(b.expense_date))
+      .sort((a, b) => byInstant(a.expense_date, b.expense_date))
       .map((e: Expense) => ({
         id: e.expense_id,
         tone: "default" as const,
@@ -2188,7 +2173,7 @@ export default function TransactionsPage() {
       .filter((c) => companyInScope(c.entity_id))
       .filter((c) => inRange(c.occurred_at, range))
       .filter((c) => statusFilters.size === 0 || statusFilters.has(c.status))
-      .sort((a, b) => a.occurred_at.localeCompare(b.occurred_at))
+      .sort((a, b) => byInstant(a.occurred_at, b.occurred_at))
       .map((c: Claim) => ({
         id: c.claim_id,
         // A settled claim is history; an outstanding one is money owed, and
@@ -2224,7 +2209,7 @@ export default function TransactionsPage() {
         (c) =>
           statusFilters.size === 0 || statusFilters.has(c.reversed_at ? "reversed" : "debited"),
       )
-      .sort((a, b) => a.occurred_at.localeCompare(b.occurred_at))
+      .sort((a, b) => byInstant(a.occurred_at, b.occurred_at))
       .map((c) => {
         const a = accountById.get(c.account_id);
         return {
@@ -2264,7 +2249,7 @@ export default function TransactionsPage() {
       .filter((r) => rebatePlanFilter.size === 0 || rebatePlanFilter.has(r.plan_id))
       .filter((r) => rebateWindowFilter === "all" || r.window_start === rebateWindowFilter)
       .filter((r) => statusFilters.size === 0 || statusFilters.has(r.live_status))
-      .sort((a, b) => a.window_end.localeCompare(b.window_end) || b.net_loss - a.net_loss)
+      .sort((a, b) => byInstant(a.window_end, b.window_end) || b.net_loss - a.net_loss)
       .map((r) => ({
         id: r.payout_id,
         tone: tone(r.live_status),
@@ -2300,7 +2285,7 @@ export default function TransactionsPage() {
   const leaderTransferRows = useMemo<SheetRow[]>(() => {
     return inRangeOr<LeaderTransferRow>("leadertransfer", leaderTransfers)
       .filter((t) => inRange(t.created_at, range))
-      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .sort((a, b) => byInstant(a.created_at, b.created_at))
       .map((t) => ({
         id: t.transfer_id,
         tone: "default" as const,
@@ -2347,6 +2332,34 @@ export default function TransactionsPage() {
     if (!flagIds?.size) return tabRows;
     return tabRows.map((r) => (flagIds.has(Number(r.id)) ? { ...r, flag: "staff_error" as const } : r));
   }, [tabRows, flagIds]);
+
+  /**
+   * Sums over the rows on screen — after the dates, status pills and search.
+   * Failed rows never moved money, nor did a reversed leader withdrawal or a
+   * skipped rebate, so they are counted apart rather than added in. A settled
+   * claim is still money, so claims keep their muted rows.
+   */
+  const rowSums = useMemo(() => {
+    const keys: string[] = tab === "deposit" ? ["amount", "bonus", "total"] : ["amount"];
+    const col = COL[tab] as Record<string, number | undefined>;
+    const sums = keys.map(() => 0);
+    let left = 0;
+    for (const r of rows) {
+      if (r.tone === "danger" || (r.tone === "muted" && tab !== "claim")) {
+        left++;
+        continue;
+      }
+      keys.forEach((k, i) => {
+        const at = col[k];
+        const v = at === undefined ? null : parseAmount(r.cells[at] ?? "");
+        if (v !== null) sums[i] += v;
+      });
+    }
+    return {
+      parts: keys.map((k, i) => ({ label: k === "amount" ? "Amount" : k === "bonus" ? "Bonus" : "Total", value: sums[i] })),
+      left,
+    };
+  }, [rows, tab]);
 
   // ---- bonus-plan typeahead for the deposit Bonus % cell ----
 
@@ -5605,44 +5618,7 @@ export default function TransactionsPage() {
           />
         </div>
         {/* Date range: a quick preset, or type the edges (which makes it custom). */}
-        <Select
-          value={preset}
-          onValueChange={(v) => v && v !== "custom" && applyPreset(v as RangePreset)}
-          items={[...RANGE_PRESETS.map((p) => ({ value: p.key, label: p.label })), { value: "custom", label: "Custom" }]}
-        >
-          <SelectTrigger className="h-8 w-32 cursor-pointer text-[13px]" title={rangeLabel(range)}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {RANGE_PRESETS.map((p) => (
-              <SelectItem key={p.key} value={p.key} className="cursor-pointer">
-                {p.label}
-              </SelectItem>
-            ))}
-            <SelectItem value="custom" disabled>
-              Custom
-            </SelectItem>
-          </SelectContent>
-        </Select>
-        <div className="flex items-center gap-1 text-[12px] text-muted-foreground">
-          <Input
-            type="date"
-            value={range.from ?? ""}
-            max={range.to ?? undefined}
-            onChange={(e) => setRangeEdge("from", e.target.value)}
-            className="h-8 w-[138px] text-[12px]"
-            title="From"
-          />
-          <span>–</span>
-          <Input
-            type="date"
-            value={range.to ?? ""}
-            min={range.from ?? undefined}
-            onChange={(e) => setRangeEdge("to", e.target.value)}
-            className="h-8 w-[138px] text-[12px]"
-            title="To"
-          />
-        </div>
+        <DateRangeControl preset={preset} range={range} onPreset={applyPreset} onEdge={setRangeEdge} />
 
         <span className="text-xs text-muted-foreground">
           {rowsLoading ? (
@@ -5659,6 +5635,29 @@ export default function TransactionsPage() {
             </>
           )}
         </span>
+        {!rowsLoading && rows.length > 0 && (
+          <span
+            className="rounded-full border border-border bg-muted/40 px-2.5 py-0.5 text-[11px] tabular-nums text-foreground"
+            title={
+              "Sum of the rows listed, after the dates, status and search." +
+              (rowSums.left
+                ? `\n${rowSums.left} failed / reversed / skipped row${rowSums.left === 1 ? " is" : "s are"} left out.`
+                : "") +
+              (rowsLoadingMore ? "\nStill loading — the sum grows as the rest arrives." : "")
+            }
+          >
+            {rowSums.parts.map((p, i) => (
+              <span key={p.label}>
+                {i > 0 && <span className="text-muted-foreground"> · </span>}
+                <span className="text-muted-foreground">{p.label} </span>
+                <span className="font-semibold">{fmtAmount(p.value)}</span>
+              </span>
+            ))}
+            {rowSums.left > 0 && (
+              <span className="text-muted-foreground"> · {rowSums.left} excluded</span>
+            )}
+          </span>
+        )}
 
         {/* How much free credit is still giveable this month. The cap has
             always been enforced on save; shown here it stops CS typing rows

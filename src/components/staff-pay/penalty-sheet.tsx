@@ -16,8 +16,10 @@ import { SheetGrid, type SheetColumn, type SheetRow } from "@/components/sheet/s
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { DateRangeControl, useDateRange } from "@/components/date-range-control";
 import { useStore } from "@/lib/store";
 import { formatRM } from "@/lib/format";
+import { byInstant, inRange } from "@/lib/date-range";
 import { cn } from "@/lib/utils";
 import {
   fmtAmount,
@@ -118,6 +120,7 @@ export function PenaltySheet({ prefill = null }: { prefill?: PenaltyPrefill | nu
   const { data, loading, error, reload } = useStaffPay(currentMonth());
   const [selectedIds, setSelectedIds] = useState<(string | number)[]>([]);
   const [search, setSearch] = useState("");
+  const { preset, range, applyPreset, setRangeEdge } = useDateRange("this_month");
   const [statusFilter, setStatusFilter] = useState<Set<string>>(() => new Set());
   const [voiding, setVoiding] = useState<StaffPenalty | null>(null);
   const [selectedDrafts, setSelectedDrafts] = useState<number[]>([]);
@@ -458,8 +461,9 @@ export function PenaltySheet({ prefill = null }: { prefill?: PenaltyPrefill | nu
       (data?.penalties ?? [])
         .filter((p) => companyInScope(p.company_entity_id))
         .filter((p) => statusFilter.size === 0 || statusFilter.has(statusOf(p)))
+        .filter((p) => inRange(p.occurred_at, range))
         .slice()
-        .sort((a, b) => a.occurred_at.localeCompare(b.occurred_at))
+        .sort((a, b) => byInstant(a.occurred_at, b.occurred_at))
         .map((p): SheetRow => {
           const st = statusOf(p);
           const cells = Array<string>(N_COLS).fill("");
@@ -486,7 +490,7 @@ export function PenaltySheet({ prefill = null }: { prefill?: PenaltyPrefill | nu
           return { id: p.penalty_id, tone: st === "void" ? "muted" : st === "deducted" ? "default" : "warning", cells };
         })
         .filter((r) => !q || r.cells.some((c) => c.toLowerCase().includes(q))),
-    [data, companyInScope, statusFilter, statusOf, nameOf, entityName, deductedIn, leaderIds, q],
+    [data, companyInScope, statusFilter, statusOf, nameOf, entityName, deductedIn, leaderIds, q, range],
   );
 
   // ---- correcting a saved row ----
@@ -571,6 +575,7 @@ export function PenaltySheet({ prefill = null }: { prefill?: PenaltyPrefill | nu
             placeholder="Search rows…"
             className="h-8 w-52 text-[13px]"
           />
+          <DateRangeControl preset={preset} range={range} onPreset={applyPreset} onEdge={setRangeEdge} />
           <div className="flex items-center gap-1" role="group" aria-label="Status">
             {STATUS_PILLS.map(([v, label]) => {
               const on = statusFilter.has(v);

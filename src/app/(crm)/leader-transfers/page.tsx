@@ -28,6 +28,8 @@ import { useStore } from "@/lib/store";
 import { formatRM, formatDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { LeaderCashDialog, useLeaderCash } from "@/components/leader-cash";
+import { DateRangeControl, useDateRange } from "@/components/date-range-control";
+import { byInstant, inRange, rangeLabel } from "@/lib/date-range";
 
 type LeaderTransfer = {
   transfer_id: number;
@@ -86,6 +88,9 @@ export default function LeaderTransfersPage() {
   const [rows, setRows] = useState<LeaderTransfer[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [search, setSearch] = useState("");
+  const { preset, range, applyPreset, setRangeEdge } = useDateRange("this_month");
+  /** One leader's side of the ledger: what they sent (red) and got (green). */
+  const [leaderFilter, setLeaderFilter] = useState<string>("all");
   const [open, setOpen] = useState(false);
   const { cash, reload: reloadCash } = useLeaderCash();
   /** The leader whose cash breakdown is open. */
@@ -109,11 +114,24 @@ export default function LeaderTransfersPage() {
     void load();
   }, [load]);
 
-  // Per-leader net flow — the report: sent, received, and net for each leader.
+  /** The transfers inside the date range, newest first. */
+  const inRangeRows = useMemo(
+    () =>
+      rows
+        .filter((r) => inRange(r.created_at, range))
+        .sort((a, b) => byInstant(b.created_at, a.created_at)),
+    [rows, range],
+  );
+  const pickedLeader = leaderFilter === "all" ? null : Number(leaderFilter);
+
+  // Per-leader net flow over the date range: sent, received, and net.
   const summary = useMemo(() => {
     const m = new Map<number, { sent: number; received: number }>();
     for (const l of leaders) m.set(l.user_id, { sent: 0, received: 0 });
-    for (const r of rows) {
+    for (const r of inRangeRows) {
+      // A leader moving their own money between bank and cash is neither
+      // sent nor received.
+      if (r.from_leader_user_id === r.to_leader_user_id) continue;
       const f = m.get(r.from_leader_user_id) ?? { sent: 0, received: 0 };
       f.sent += r.amount;
       m.set(r.from_leader_user_id, f);
@@ -128,20 +146,38 @@ export default function LeaderTransfersPage() {
       received: v.received,
       net: v.received - v.sent,
     }));
-  }, [rows, leaders, userName]);
+  }, [inRangeRows, leaders, userName]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
-      (r) =>
-        userName(r.from_leader_user_id).toLowerCase().includes(q) ||
-        userName(r.to_leader_user_id).toLowerCase().includes(q) ||
-        (r.note ?? "").toLowerCase().includes(q),
-    );
-  }, [rows, search, userName]);
+    return inRangeRows
+      .filter(
+        (r) =>
+          pickedLeader === null ||
+          r.from_leader_user_id === pickedLeader ||
+          r.to_leader_user_id === pickedLeader,
+      )
+      .filter(
+        (r) =>
+          !q ||
+          userName(r.from_leader_user_id).toLowerCase().includes(q) ||
+          userName(r.to_leader_user_id).toLowerCase().includes(q) ||
+          (r.note ?? "").toLowerCase().includes(q),
+      );
+  }, [inRangeRows, pickedLeader, search, userName]);
 
-  const total = useMemo(() => rows.reduce((a, r) => a + r.amount, 0), [rows]);
+  const total = useMemo(() => filtered.reduce((a, r) => a + r.amount, 0), [filtered]);
+  /** With a leader picked: money in minus money out over what is listed. */
+  const pickedNet = useMemo(() => {
+    if (pickedLeader === null) return null;
+    let net = 0;
+    for (const r of filtered) {
+      if (r.from_leader_user_id === r.to_leader_user_id) continue;
+      if (r.to_leader_user_id === pickedLeader) net += r.amount;
+      else if (r.from_leader_user_id === pickedLeader) net -= r.amount;
+    }
+    return net;
+  }, [filtered, pickedLeader]);
 
   if (me && me.role !== "super_admin") {
     return (
@@ -174,7 +210,8 @@ export default function LeaderTransfersPage() {
       {/* Report: per-leader net flow. */}
       <div>
         <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Net flow per leader
+          Net flow per leader{" "}
+          <span className="font-normal normal-case">· {rangeLabel(range)}</span>
         </h2>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {summary.map((s) => (
@@ -225,9 +262,48 @@ export default function LeaderTransfersPage() {
           <span className="text-sm font-semibold">
             History{" "}
             <span className="font-normal text-muted-foreground">
-              · {rows.length} transfer{rows.length === 1 ? "" : "s"} · {formatRM(total)} total
+              · {filtered.length} transfer{filtered.length === 1 ? "" : "s"} · {formatRM(total)} total
+              {pickedNet !== null && (
+                <>
+                  {" · net "}
+                  <span
+                    className={cn(
+                      "font-medium tabular-nums",
+                      pickedNet > 0 && "text-emerald-600 dark:text-emerald-400",
+                      pickedNet < 0 && "text-red-600 dark:text-red-400",
+                    )}
+                  >
+                    {pickedNet > 0 ? "+" : ""}
+                    {formatRM(pickedNet)}
+                  </span>
+                </>
+              )}
             </span>
           </span>
+          <div className="flex flex-wrap items-center gap-2">
+          <DateRangeControl preset={preset} range={range} onPreset={applyPreset} onEdge={setRangeEdge} />
+          <Select
+            value={leaderFilter}
+            onValueChange={(v) => v && setLeaderFilter(v)}
+            items={[
+              { value: "all", label: "All leaders" },
+              ...leaders.map((l) => ({ value: String(l.user_id), label: l.full_name })),
+            ]}
+          >
+            <SelectTrigger className="h-8 w-40 cursor-pointer text-[13px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all" className="cursor-pointer">
+                All leaders
+              </SelectItem>
+              {leaders.map((l) => (
+                <SelectItem key={l.user_id} value={String(l.user_id)} className="cursor-pointer">
+                  {l.full_name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <div className="relative">
             <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
@@ -238,6 +314,7 @@ export default function LeaderTransfersPage() {
               placeholder="Search leader or note…"
               className="h-8 w-56 pl-7 text-[13px]"
             />
+          </div>
           </div>
         </div>
         <div className="overflow-x-auto">
@@ -255,27 +332,46 @@ export default function LeaderTransfersPage() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((r) => (
+              {filtered.map((r) => {
+                // Money out is red, money in green. A leader's own bank-to-cash
+                // move is neither, so it stays plain.
+                const own = r.from_leader_user_id === r.to_leader_user_id;
+                const outCls = own ? "" : "text-red-600 dark:text-red-400";
+                const inCls = own ? "" : "text-emerald-600 dark:text-emerald-400";
+                const amountSide =
+                  own || pickedLeader === null
+                    ? null
+                    : r.to_leader_user_id === pickedLeader
+                      ? "in"
+                      : "out";
+                return (
                 <tr key={r.transfer_id} className="border-b border-border/60 last:border-0">
                   <td className="whitespace-nowrap px-4 py-2 text-muted-foreground">
                     {formatDateTime(r.created_at)}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2">
+                  <td className={cn("whitespace-nowrap px-4 py-2 font-medium", outCls)}>
                     {userName(r.from_leader_user_id)}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2 text-muted-foreground">
+                  <td className={cn("whitespace-nowrap px-4 py-2", outCls || "text-muted-foreground")}>
                     {accountLabel(r.from_account_id, r.from_cash, r.from_bank_transfer)}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2">
+                  <td className={cn("whitespace-nowrap px-4 py-2 font-medium", inCls)}>
                     <span className="inline-flex items-center gap-1.5">
                       <ArrowRight className="h-3 w-3 text-muted-foreground" />
                       {userName(r.to_leader_user_id)}
                     </span>
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2 text-muted-foreground">
+                  <td className={cn("whitespace-nowrap px-4 py-2", inCls || "text-muted-foreground")}>
                     {accountLabel(r.to_account_id, r.to_cash, r.to_bank_transfer)}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2 text-right font-medium tabular-nums">
+                  <td
+                    className={cn(
+                      "whitespace-nowrap px-4 py-2 text-right font-medium tabular-nums",
+                      amountSide === "in" && "text-emerald-600 dark:text-emerald-400",
+                      amountSide === "out" && "text-red-600 dark:text-red-400",
+                    )}
+                  >
+                    {amountSide === "in" ? "+" : amountSide === "out" ? "−" : ""}
                     {formatRM(r.amount)}
                   </td>
                   <td className="max-w-[280px] truncate px-4 py-2 text-muted-foreground">
@@ -285,13 +381,14 @@ export default function LeaderTransfersPage() {
                     {userName(r.created_by_user_id)}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {loaded && filtered.length === 0 && (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-sm text-muted-foreground">
                     {rows.length === 0
                       ? "No leader transfers yet."
-                      : "No transfers match your search."}
+                      : "No transfers match the dates, leader or search."}
                   </td>
                 </tr>
               )}

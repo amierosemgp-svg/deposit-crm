@@ -1,5 +1,6 @@
 "use client";
 
+import { byInstant, localYmd } from "@/lib/date-range";
 import { useMemo, useState } from "react";
 import { useStore } from "@/lib/store";
 import { useHydratePlayers } from "@/lib/use-players";
@@ -203,7 +204,8 @@ export default function DepositsPage() {
         // deposit still waiting for CS has no answer, so it is out of every
         // range rather than silently counted as day zero.
         if (!stamp) return false;
-        const day = stamp.slice(0, 10);
+        // The Malaysia day, not the UTC one the string starts with.
+        const day = localYmd(stamp);
         if (dateFrom && day < dateFrom) return false;
         if (dateTo && day > dateTo) return false;
         return true;
@@ -246,7 +248,7 @@ export default function DepositsPage() {
     () =>
       [...searched]
         .filter((d) => statusFilter === "all" || d.status === statusFilter)
-        .sort((a, b) => b.created_at.localeCompare(a.created_at)),
+        .sort((a, b) => byInstant(b.created_at, a.created_at)),
     [searched, statusFilter],
   );
 
