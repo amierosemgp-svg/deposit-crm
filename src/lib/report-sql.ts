@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
-import type { AuthedUser } from "@/lib/auth";
+import { AuthError, type AuthedUser } from "@/lib/auth";
+import { instantMs } from "@/lib/date-range";
 import { POINTS_ONLY_BANK } from "@/lib/points-adjustment";
 
 /**
@@ -83,15 +84,35 @@ export type ReportParams = {
  * with the clock instead of snapping to midnight and emptying the sheet at the
  * start of a shift.
  *
- * Off for now: CS see all-time data until the business says otherwise. Set
- * CS_WINDOW_HOURS back to 24 to restore the rolling day everywhere at once.
+ * Set CS_WINDOW_HOURS to null to give CS all-time data again (as it was from
+ * 30 Sep to 1 Dec 2026).
  */
-const CS_WINDOW_HOURS: number | null = null;
+const CS_WINDOW_HOURS: number | null = 24;
 
 export function csCutoff(user: AuthedUser): string | null {
   return user.role === "cs_agent" && CS_WINDOW_HOURS !== null
     ? new Date(Date.now() - CS_WINDOW_HOURS * 60 * 60 * 1000).toISOString()
     : null;
+}
+
+/**
+ * Refuse a CS change to a row older than their window.
+ *
+ * Hiding old rows was never enough on its own: the edit and delete routes
+ * took any id in the CS's company, so a September deposit opened by mistake
+ * was re-booked on 1 Dec and moved CIMB and the Mega888 kiosk with it. An old
+ * row is the desk's history — a leader's to correct.
+ */
+export function assertInCsWindow(user: AuthedUser, createdAt: string | null | undefined): void {
+  const cutoff = csCutoff(user);
+  if (!cutoff || !createdAt) return;
+  const at = instantMs(createdAt);
+  if (at > 0 && at < Date.parse(cutoff)) {
+    throw new AuthError(
+      403,
+      `That row is older than ${CS_WINDOW_HOURS} hours — ask a leader to change it`,
+    );
+  }
 }
 
 export function parseReportParams(

@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { bankAccounts, players, transactions, withdrawals } from "@/db/schema";
 import { canActOnClaim } from "@/lib/claims";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
+import { assertInCsWindow } from "@/lib/report-sql";
 import { assertNotArchived, jsonError } from "@/lib/api-helpers";
 import { appendEditNote, describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 import { InsufficientBankBalanceError } from "@/lib/bank-balance";
@@ -130,6 +131,7 @@ export async function PATCH(
         .where(eq(withdrawals.withdrawal_id, withdrawalId))
         .for("update");
       if (!row) throw new AuthError(404, "Withdrawal not found");
+      assertInCsWindow(user, row.created_at);
 
       const [player] = await txn
         .select()
@@ -563,6 +565,7 @@ export async function DELETE(
         .where(eq(withdrawals.withdrawal_id, withdrawalId))
         .for("update");
       if (!wd) throw new AuthError(404, "Withdrawal not found");
+      assertInCsWindow(user, wd.created_at);
 
       const [player] = await txn
         .select()
