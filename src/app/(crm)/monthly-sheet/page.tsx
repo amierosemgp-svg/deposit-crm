@@ -9,13 +9,12 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { Loader2, Settings2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Settings2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
@@ -36,6 +35,18 @@ import {
 function currentMonth() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+/** "2026-09" shifted by n months. */
+function shiftMonth(month: string, n: number) {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(y, m - 1 + n, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function monthLabel(month: string) {
+  const [y, m] = month.split("-").map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString("en-MY", { month: "long", year: "numeric" });
 }
 
 function Num({ value, format = "money" }: { value: number | null; format?: Line["format"] }) {
@@ -182,8 +193,12 @@ export default function MonthlySheetPage() {
   const leaders = useMemo(
     () =>
       entities
-        .filter((e) => e.entity_type === "leader")
-        .sort((a, b) => a.entity_id - b.entity_id),
+        .filter(
+          (e) =>
+            e.entity_type === "leader" &&
+            entities.some((c) => c.entity_type === "company" && c.parent_entity_id === e.entity_id),
+        )
+        .sort((a, b) => a.name.localeCompare(b.name)),
     [entities],
   );
 
@@ -204,6 +219,7 @@ export default function MonthlySheetPage() {
   const [reload, setReload] = useState(0);
 
   const leader = leaderId || (leaders[0] ? String(leaders[0].entity_id) : "");
+  const leaderIdx = leaders.findIndex((l) => String(l.entity_id) === leader);
   const key = leader && month ? `leader=${leader}&month=${month}&r=${reload}` : "";
   const loading = !!key && result?.key !== key;
   const data = result?.data ?? null;
@@ -250,12 +266,21 @@ export default function MonthlySheetPage() {
         </p>
       </div>
 
-      <Card className="flex flex-wrap items-end gap-4 p-4">
-        <div className="space-y-1.5">
-          <Label>Leader</Label>
+      <Card className="flex flex-row flex-wrap items-center gap-x-6 gap-y-3 p-3">
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="cursor-pointer"
+            aria-label="Previous leader"
+            disabled={leaderIdx <= 0}
+            onClick={() => setLeaderId(String(leaders[leaderIdx - 1].entity_id))}
+          >
+            <ChevronLeft className="size-4" />
+          </Button>
           <Select value={leader} onValueChange={(v) => v && setLeaderId(v)}>
-            <SelectTrigger className="w-64 cursor-pointer">
-              <SelectValue placeholder="Pick a leader" />
+            <SelectTrigger className="w-60 cursor-pointer" aria-label="Leader">
+              <SelectValue placeholder="Pick a leader">{leaders[leaderIdx]?.name}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {leaders.map((l) => (
@@ -265,18 +290,59 @@ export default function MonthlySheetPage() {
               ))}
             </SelectContent>
           </Select>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="cursor-pointer"
+            aria-label="Next leader"
+            disabled={leaderIdx < 0 || leaderIdx >= leaders.length - 1}
+            onClick={() => setLeaderId(String(leaders[leaderIdx + 1].entity_id))}
+          >
+            <ChevronRight className="size-4" />
+          </Button>
         </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="sheet-month">Month</Label>
-          <Input
-            id="sheet-month"
-            type="month"
-            value={month}
-            onChange={(e) => e.target.value && setMonth(e.target.value)}
-            className="w-44 cursor-pointer"
-          />
+
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="cursor-pointer"
+            aria-label="Previous month"
+            onClick={() => setMonth(shiftMonth(month, -1))}
+          >
+            <ChevronLeft className="size-4" />
+          </Button>
+          <label className="relative cursor-pointer">
+            <span className="inline-flex h-9 min-w-40 items-center justify-center rounded-md border px-3 text-sm font-medium">
+              {monthLabel(month)}
+            </span>
+            <Input
+              type="month"
+              aria-label="Month"
+              value={month}
+              onChange={(e) => e.target.value && setMonth(e.target.value)}
+              onClick={(e) => e.currentTarget.showPicker?.()}
+              className="absolute inset-0 h-full cursor-pointer opacity-0"
+            />
+          </label>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="cursor-pointer"
+            aria-label="Next month"
+            disabled={month >= currentMonth()}
+            onClick={() => setMonth(shiftMonth(month, 1))}
+          >
+            <ChevronRight className="size-4" />
+          </Button>
+          {month !== currentMonth() && (
+            <Button variant="link" size="sm" className="cursor-pointer" onClick={() => setMonth(currentMonth())}>
+              This month
+            </Button>
+          )}
         </div>
-        {loading && <Loader2 className="mb-2 size-4 animate-spin text-muted-foreground" />}
+
+        {loading && <Loader2 className="size-4 animate-spin text-muted-foreground" />}
         {data && casinos.length > 0 && (
           <Button
             variant="outline"
