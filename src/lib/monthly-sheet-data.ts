@@ -4,6 +4,7 @@ import {
   DEPOSIT_COUNTS,
   IS_FREE_CREDIT,
   IS_STAFF_ERROR,
+  RB_AT,
   WITHDRAWAL_COUNTS,
   inBusinessDays,
   inList,
@@ -27,7 +28,9 @@ type GameMap = Record<number, Record<string, GameFigures>>;
 const and = (parts: SQL[]) => sql.join(parts, sql` AND `);
 
 /**
- * Per company and game: deposits, bonus given away and withdrawals, for every
+ * Per company and game: deposits, bonus given away (deposit bonus, free
+ * credit, staff error, recommend), withdrawals and credit moved in or out by
+ * game transfers, for every
  * company when `ids` is null. Same counting rules as the Win / Loss report
  * (failed deposits and points-only adjustments out, only paid withdrawals).
  */
@@ -58,19 +61,47 @@ async function loadGames(runner: Runner, ids: number[] | null, from: string, to:
         FROM transactions t
        WHERE ${and([sql`((${IS_FREE_CREDIT}) OR (${IS_STAFF_ERROR}))`, ...only(sql`t.entity_id`), ...inBusinessDays(sql`t.created_at`, from, to)])}
        GROUP BY 1, 2
+    ), rec AS (
+      -- Recommend bonuses: given away like a bonus, filed under the upline's casino.
+      SELECT up.company_entity_id                       AS casino,
+             coalesce(nullif(rb.game_name, ''), '')     AS game,
+             coalesce(sum(rb.bonus_amount), 0)::float8  AS bonus
+        FROM referral_bonuses rb
+        JOIN players up ON up.player_id = rb.upline_player_id
+       WHERE ${and([sql`rb.status = 'assigned'`, ...only(sql`up.company_entity_id`), ...inBusinessDays(RB_AT, from, to)])}
+       GROUP BY 1, 2
+    ), moved AS (
+      -- Credit a member moved from one game to another: out of one, into the other.
+      SELECT casino, game, sum(amount)::float8 AS moved FROM (
+        SELECT pl.company_entity_id AS casino, gt.to_game AS game, gt.transfer_amount AS amount,
+               gt.player_id, gt.created_at, gt.status
+          FROM game_transfers gt JOIN players pl ON pl.player_id = gt.player_id
+        UNION ALL
+        SELECT pl.company_entity_id, gt.from_game, -gt.transfer_amount,
+               gt.player_id, gt.created_at, gt.status
+          FROM game_transfers gt JOIN players pl ON pl.player_id = gt.player_id
+      ) m
+       WHERE ${and([sql`m.status = 'completed'`, ...only(sql`m.casino`), ...inBusinessDays(sql`m.created_at`, from, to)])}
+       GROUP BY 1, 2
     ), keys AS (
       SELECT casino, game FROM dep
       UNION SELECT casino, game FROM wdr
       UNION SELECT casino, game FROM given
+      UNION SELECT casino, game FROM rec
+      UNION SELECT casino, game FROM moved
     )
     SELECT k.casino, k.game,
            coalesce(dep.deposits, 0)                          AS deposits,
-           coalesce(dep.bonus, 0) + coalesce(given.bonus, 0)  AS bonus,
-           coalesce(wdr.withdrawals, 0)                       AS withdrawals
+           coalesce(dep.bonus, 0) + coalesce(given.bonus, 0)
+             + coalesce(rec.bonus, 0)                         AS bonus,
+           coalesce(wdr.withdrawals, 0)                       AS withdrawals,
+           coalesce(moved.moved, 0)                           AS moved
       FROM keys k
       LEFT JOIN dep   ON dep.casino = k.casino   AND dep.game = k.game
       LEFT JOIN wdr   ON wdr.casino = k.casino   AND wdr.game = k.game
       LEFT JOIN given ON given.casino = k.casino AND given.game = k.game
+      LEFT JOIN rec   ON rec.casino = k.casino   AND rec.game = k.game
+      LEFT JOIN moved ON moved.casino = k.casino AND moved.game = k.game
      WHERE k.casino IS NOT NULL`);
 
   const games: GameMap = {};
@@ -79,6 +110,7 @@ async function loadGames(runner: Runner, ids: number[] | null, from: string, to:
       deposits: Number(r.deposits),
       bonus: Number(r.bonus),
       withdrawals: Number(r.withdrawals),
+      moved: Number(r.moved),
     };
   }
   return games;
@@ -170,7 +202,7 @@ export async function loadMonthlySheet(
       name: c.name,
       upline_entity_id: c.upline_entity_id,
       nett: nettOf({
-        credit: sum(slots.map((f) => f.deposits + f.bonus - f.withdrawals)),
+        credit: sum(slots.map((f) => f.deposits + f.bonus + f.moved - f.withdrawals)),
         given: sum(slots.map((f) => f.bonus)),
         fourDCredit: fourD?.deposits ?? 0,
         fourDWin: fourD?.withdrawals ?? 0,

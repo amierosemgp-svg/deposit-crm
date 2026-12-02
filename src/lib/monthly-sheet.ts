@@ -16,9 +16,10 @@
  *
  * How a figure is built, per casino and game, for the calendar month (MYT):
  *
- *   credit   deposits + deposit bonus + free credit + staff error − withdrawals
+ *   credit   deposits + bonus given − withdrawals ± game transfers
  *            (what went through the kiosk: the sheet's "total credit")
- *   bonus    deposit bonus + free credit + staff error, shown negative
+ *   bonus    deposit bonus + free credit + staff error + recommend bonus,
+ *            shown negative
  *   credit + bonus = deposits − withdrawals, the house's take on that game.
  *
  * Checked against September 2026 at Ocean King: Bonus pussy at Ocean is
@@ -164,8 +165,9 @@ export const round2 = (n: number) => Math.round(n * 100) / 100;
 /** One casino's figures for one game. */
 export type GameFigures = {
   deposits: number;
-  bonus: number; // deposit bonus + free credit + staff error
+  bonus: number; // deposit bonus + free credit + staff error + recommend
   withdrawals: number;
+  moved: number; // game transfers: in − out (sums to 0 across games)
 };
 
 /**
@@ -257,7 +259,7 @@ export type Section = { title: string; lines: Line[] };
 export function buildSheet(data: MonthlySheetData): Section[] {
   const ids = data.casinos.map((c) => c.entity_id);
   const fig = (id: number, game: string): GameFigures =>
-    data.games[id]?.[game] ?? { deposits: 0, bonus: 0, withdrawals: 0 };
+    data.games[id]?.[game] ?? { deposits: 0, bonus: 0, withdrawals: 0, moved: 0 };
   const per = (fn: (id: number, i: number) => number) => ids.map((id, i) => round2(fn(id, i)));
   const col = (lines: Line[], i: number) => sum(lines.map((l) => l.cells?.[i] ?? 0));
 
@@ -281,7 +283,7 @@ export function buildSheet(data: MonthlySheetData): Section[] {
     cells: per((id) =>
       sum(r.games.map((g) => {
         const f = fig(id, g);
-        return f.deposits + f.bonus - f.withdrawals;
+        return f.deposits + f.bonus + f.moved - f.withdrawals;
       })),
     ),
     kind: r.extra ? "extra" : undefined,
