@@ -287,23 +287,12 @@ export function buildSheet(data: MonthlySheetData): Section[] {
     kind: r.extra ? "extra" : undefined,
     note: r.extra ? EXTRA_NOTE : undefined,
   }));
+  // The sheet's row 19: every game's credit, before costing.
   const totalCredit: Line = {
-    label: "total credit",
+    label: "total赚",
     cells: per((_, i) => col(creditLines, i)),
     kind: "total",
   };
-  const costingPct = data.casinos.map((c) => c.costing_pct);
-  const costing: Line = {
-    label: "Costing",
-    cells: per((_, i) => -totalCredit.cells![i] * (costingPct[i] / 100)),
-    note: "Total credit × the company's costing %. Set it under Company settings.",
-  };
-  const afterCosting: Line = {
-    label: "total赚",
-    cells: per((_, i) => totalCredit.cells![i] + costing.cells![i]),
-    kind: "total",
-  };
-
   // Bonus block.
   const bonusLines: Line[] = [
     ...BONUS_ROWS.map((r) => ({ ...r, extra: false })),
@@ -323,9 +312,22 @@ export function buildSheet(data: MonthlySheetData): Section[] {
       ? { label: r.label, cells: per((id) => -(data.expenses[id]?.bank_charge ?? 0)) }
       : { label: r.label, cells: null },
   );
+  // The sheet's row 48: credit less bonus and bank charge, still before
+  // costing, which the sheet only takes off in its right-hand columns.
   const subtotal: Line = {
     label: "Total",
-    cells: per((_, i) => afterCosting.cells![i] + col(bonusLines, i) + col(adjLines, i)),
+    cells: per((_, i) => totalCredit.cells![i] + col(bonusLines, i) + col(adjLines, i)),
+    kind: "total",
+  };
+  const costingPct = data.casinos.map((c) => c.costing_pct);
+  const costing: Line = {
+    label: "Costing",
+    cells: per((_, i) => -totalCredit.cells![i] * (costingPct[i] / 100)),
+    note: "Total credit (row 19) × the company's costing %. Set it under Company settings.",
+  };
+  const afterCosting: Line = {
+    label: "After costing",
+    cells: per((_, i) => subtotal.cells![i] + costing.cells![i]),
     kind: "total",
   };
 
@@ -343,7 +345,7 @@ export function buildSheet(data: MonthlySheetData): Section[] {
   ];
   const earned: Line = {
     label: "total赚",
-    cells: per((_, i) => subtotal.cells![i] + dNett[i]),
+    cells: per((_, i) => afterCosting.cells![i] + dNett[i]),
     kind: "total",
   };
 
@@ -367,17 +369,18 @@ export function buildSheet(data: MonthlySheetData): Section[] {
   };
 
   return [
+    { title: "Credit", lines: [...creditLines, totalCredit] },
     {
-      title: "Credit",
+      title: "Bonus and adjustments",
       lines: [
-        ...creditLines,
-        totalCredit,
+        ...bonusLines,
+        ...adjLines,
+        subtotal,
         { label: "Costing %", cells: costingPct, total: null, format: "pct" },
         costing,
         afterCosting,
       ],
     },
-    { title: "Bonus and adjustments", lines: [...bonusLines, ...adjLines, subtotal] },
     { title: "4D", lines: [...fourD, earned] },
     { title: "Costs", lines: [...costLines, nett] },
     { title: "Leader bonus", lines: leaderBonus(data, nett.cells!) },
