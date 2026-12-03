@@ -1,6 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { AuthError, type AuthedUser } from "@/lib/auth";
-import { instantMs } from "@/lib/date-range";
+import type { AuthedUser } from "@/lib/auth";
 import { POINTS_ONLY_BANK } from "@/lib/points-adjustment";
 
 /**
@@ -73,48 +72,6 @@ export type ReportParams = {
  * The filter bar, parsed. Returns a string instead of params when something is
  * malformed, so the route can answer 400 rather than quietly widen the query.
  */
-/**
- * How far back a CS agent may look: a rolling 24 hours.
- *
- * They work the day in front of them, and everything they need to act on — a
- * pending deposit, a withdrawal waiting to be paid — happened within it. The
- * rest is the desk's history, which is a leader's to read.
- *
- * Returned as an ISO instant rather than a business day, so the window rolls
- * with the clock instead of snapping to midnight and emptying the sheet at the
- * start of a shift.
- *
- * Set CS_WINDOW_HOURS to null to give CS all-time data again (as it was from
- * 30 Sep to 1 Dec 2026).
- */
-const CS_WINDOW_HOURS: number | null = 24;
-
-export function csCutoff(user: AuthedUser): string | null {
-  return user.role === "cs_agent" && CS_WINDOW_HOURS !== null
-    ? new Date(Date.now() - CS_WINDOW_HOURS * 60 * 60 * 1000).toISOString()
-    : null;
-}
-
-/**
- * Refuse a CS change to a row older than their window.
- *
- * Hiding old rows was never enough on its own: the edit and delete routes
- * took any id in the CS's company, so a September deposit opened by mistake
- * was re-booked on 1 Dec and moved CIMB and the Mega888 kiosk with it. An old
- * row is the desk's history — a leader's to correct.
- */
-export function assertInCsWindow(user: AuthedUser, createdAt: string | null | undefined): void {
-  const cutoff = csCutoff(user);
-  if (!cutoff || !createdAt) return;
-  const at = instantMs(createdAt);
-  if (at > 0 && at < Date.parse(cutoff)) {
-    throw new AuthError(
-      403,
-      `That row is older than ${CS_WINDOW_HOURS} hours — ask a leader to change it`,
-    );
-  }
-}
-
 export function parseReportParams(
   url: string,
 ): ReportParams | { error: string } {

@@ -1,10 +1,10 @@
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "@/db";
 import { authErrorResponse, requireUser } from "@/lib/auth";
+import { csViewWhere } from "@/lib/cs-limits";
 import { jsonError, leaderTransferReadFilter, visibleEntityIds } from "@/lib/api-helpers";
 import {
   all,
-  csCutoff,
   inBusinessDays,
   parseReportParams,
   scopeDeposits,
@@ -77,7 +77,8 @@ export async function GET(request: Request) {
      * rows was never the rule, just a side effect of the payload size. The same
      * 24 hours /api/state has always applied, now enforced where the rows are.
      */
-    const cutoff = csCutoff(user);
+    // Each casino keeps its own window (lib/cs-limits); null for leaders.
+    const csView = (company: SQL, date: SQL) => csViewWhere(user, company, date);
     const visible = await visibleEntityIds(user);
     // The same settlements the Leader Transfer list shows this reader.
     const settlementScope = await leaderTransferReadFilter(user, {
@@ -104,7 +105,8 @@ export async function GET(request: Request) {
       const w = [...scopeDeposits(user)];
       w.push(...inBusinessDays(sql`d.deposit_date`, p.from, p.to));
       if (p.companyId !== null) w.push(sql`d.company_entity_id = ${p.companyId}`);
-      if (cutoff) w.push(sql`d.created_at >= ${cutoff}::timestamptz`);
+      const view = await csView(sql`d.company_entity_id`, sql`d.created_at`);
+      if (view) w.push(view);
 
       const rows = await db.execute(sql`
         SELECT ${asRow("d", [
@@ -141,7 +143,8 @@ export async function GET(request: Request) {
       const w = [...scopeByPlayer(user)];
       w.push(...inBusinessDays(sql`wd.created_at`, p.from, p.to));
       if (p.companyId !== null) w.push(sql`pl.company_entity_id = ${p.companyId}`);
-      if (cutoff) w.push(sql`wd.created_at >= ${cutoff}::timestamptz`);
+      const view = await csView(sql`pl.company_entity_id`, sql`wd.created_at`);
+      if (view) w.push(view);
 
       const rows = await db.execute(sql`
         SELECT ${asRow("wd", ["requested_amount", "credit_pulled_amount"])}
@@ -185,11 +188,12 @@ export async function GET(request: Request) {
           ? sql`${col} IN (${sql.join(company.map((id) => sql`${id}`), sql`, `)})`
           : sql`false`;
 
-    const spec: Record<string, { from: SQL; scope: SQL; date: SQL; numerics: string[]; alias: string }> = {
+    const spec: Record<string, { from: SQL; scope: SQL; date: SQL; company: SQL; numerics: string[]; alias: string }> = {
       transfer: {
         from: sql`game_transfers t JOIN players pl ON pl.player_id = t.player_id`,
         scope: inCompanies(sql`pl.company_entity_id`),
         date: sql`t.created_at`,
+        company: sql`pl.company_entity_id`,
         numerics: ["transfer_amount", "from_game_balance_before"],
         alias: "t",
       },
@@ -197,6 +201,7 @@ export async function GET(request: Request) {
         from: sql`transactions t`,
         scope: sql`t.type = 'game_topup' AND t.details->>'action' = 'free_credit' AND ${inCompanies(sql`t.entity_id`)}`,
         date: sql`t.created_at`,
+        company: sql`t.entity_id`,
         numerics: ["amount"],
         alias: "t",
       },
@@ -204,6 +209,7 @@ export async function GET(request: Request) {
         from: sql`bank_cash_outs t`,
         scope: inCompanies(sql`t.entity_id`),
         date: sql`t.occurred_at`,
+        company: sql`t.entity_id`,
         numerics: ["amount"],
         alias: "t",
       },
@@ -213,6 +219,7 @@ export async function GET(request: Request) {
         // an unscoped ledger would show them every organisation's settlements.
         scope: settlementScope,
         date: sql`t.created_at`,
+        company: sql`t.from_company_entity_id`,
         numerics: ["amount"],
         alias: "t",
       },
@@ -220,6 +227,7 @@ export async function GET(request: Request) {
         from: sql`expenses t`,
         scope: inCompanies(sql`t.company_entity_id`),
         date: sql`t.expense_date`,
+        company: sql`t.company_entity_id`,
         numerics: ["amount"],
         alias: "t",
       },
@@ -227,7 +235,8 @@ export async function GET(request: Request) {
 
     const cfg = spec[sheet];
     const where: SQL[] = [cfg.scope];
-    if (cutoff) where.push(sql`${cfg.date} >= ${cutoff}::timestamptz`);
+    const view = await csView(cfg.company, cfg.date);
+    if (view) where.push(view);
     where.push(...inBusinessDays(cfg.date, p.from, p.to));
 
     // The Free Credit sheet reads a flattened row — reason, source and the

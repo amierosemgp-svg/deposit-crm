@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { gameTransfers, players, rebatePayouts, transactions, users } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { assertInCsWindow } from "@/lib/report-sql";
+import { assertCsCanEdit } from "@/lib/cs-limits";
 import { assertNotArchived, jsonError } from "@/lib/api-helpers";
 import {
   appendEditNote,
@@ -53,7 +53,7 @@ export async function DELETE(
         .where(eq(transactions.transaction_id, transactionId))
         .for("update");
       if (!row) throw new AuthError(404, "Free credit not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { companyId: row.entity_id, playerId: row.player_id, createdAt: row.created_at });
 
       const details = (row.details ?? {}) as {
         action?: string;
@@ -284,7 +284,7 @@ export async function PATCH(
         .where(eq(transactions.transaction_id, transactionId))
         .for("update");
       if (!row) throw new AuthError(404, "Free credit not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { companyId: row.entity_id, playerId: row.player_id, createdAt: row.created_at });
 
       const details = (row.details ?? {}) as FreeCreditDetails;
       if (row.type !== "game_topup" || details.action !== "free_credit") {

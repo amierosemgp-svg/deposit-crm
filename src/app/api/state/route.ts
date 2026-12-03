@@ -1,6 +1,6 @@
-import { aliasedTable, and, asc, desc, eq, getTableColumns, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { aliasedTable, and, asc, desc, eq, getTableColumns, inArray, isNull, or, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { csCutoff } from "@/lib/report-sql";
+import { csViewWhere } from "@/lib/cs-limits";
 import { db } from "@/db";
 import {
   bankAccounts,
@@ -189,9 +189,23 @@ export async function GET() {
       memberCounts.set(countsKey, { at: Date.now(), rows: playerCounts });
     }
 
-    // CS agents' look-back window (see csCutoff). Leaders and admins see the
+    // CS agents' look-back window (see lib/cs-limits). Leaders and admins see the
     // full window.
-    const csCutoffIso = csCutoff(user);
+    // Per casino: a CS on two casinos sees each one's own window.
+    const [csDeposits, csWithdrawals, csGameTransfers, csBankTransfers] = await Promise.all([
+      csViewWhere(user, deposits.company_entity_id, deposits.created_at),
+      csViewWhere(user, players.company_entity_id, withdrawals.created_at),
+      csViewWhere(
+        user,
+        sql`(SELECT p.company_entity_id FROM players p WHERE p.player_id = ${gameTransfers.player_id})`,
+        gameTransfers.created_at,
+      ),
+      csViewWhere(
+        user,
+        sql`(SELECT a.entity_id FROM bank_accounts a WHERE a.account_id = ${bankTransfers.from_account_id})`,
+        bankTransfers.created_at,
+      ),
+    ]);
 
     const accountEntityIds =
       entityIds ?? entityTree.map((e) => e.entity_id);
@@ -329,7 +343,7 @@ export async function GET() {
         .where(
           and(
             depositScopeFilter(user),
-            csCutoffIso ? gte(deposits.created_at, csCutoffIso) : undefined,
+            csDeposits,
           ),
         )
         .orderBy(desc(deposits.created_at))
@@ -353,7 +367,7 @@ export async function GET() {
             .where(
               and(
                 inPlayerScope(withdrawals.player_id),
-                csCutoffIso ? gte(withdrawals.created_at, csCutoffIso) : undefined,
+                csWithdrawals,
               ),
             )
             .orderBy(desc(withdrawals.created_at))
@@ -369,7 +383,7 @@ export async function GET() {
             .where(
               and(
                 inPlayerScope(gameTransfers.player_id),
-                csCutoffIso ? gte(gameTransfers.created_at, csCutoffIso) : undefined,
+                csGameTransfers,
               ),
             )
             .orderBy(desc(gameTransfers.created_at))
@@ -389,7 +403,7 @@ export async function GET() {
                       // it sent stays in its own list.
                       eq(bankTransfers.initiated_by_user_id, user.user_id),
                     ),
-                csCutoffIso ? gte(bankTransfers.created_at, csCutoffIso) : undefined,
+                csBankTransfers,
               ),
             )
             .orderBy(desc(bankTransfers.created_at))

@@ -1,5 +1,7 @@
 // Shapes mirror the API/DB (see src/db/schema.ts).
 
+import type { CsLimitMap } from "@/lib/cs-limits-shared";
+
 export type UserRole = "super_admin" | "company_leader" | "cs_agent" | "viewer";
 
 export type EntityType = "main_company" | "leader" | "company" | "cs";
@@ -744,6 +746,8 @@ export type Expense = {
 
 export type ServerSettings = {
   transfer_auto_confirm_hours?: number;
+  /** Per casino: how far back its CS see, and may still edit (lib/cs-limits-shared). */
+  cs_limits_by_company?: CsLimitMap;
   /**
    * Smallest balance a player may withdraw against, in RM, measured *excluding*
    * bonus credit. 0 or absent disables the check.

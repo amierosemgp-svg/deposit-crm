@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { gameTransfers, players, transactions } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { assertInCsWindow } from "@/lib/report-sql";
+import { assertCsCanEdit } from "@/lib/cs-limits";
 import { assertNotArchived, jsonError } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 import {
@@ -87,7 +87,7 @@ export async function PATCH(
         .where(eq(gameTransfers.transfer_id, transferId))
         .for("update");
       if (!row) throw new AuthError(404, "Transfer not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { playerId: row.player_id, createdAt: row.created_at });
 
       const [oldPlayer] = await txn
         .select()
@@ -377,7 +377,7 @@ export async function DELETE(
         .where(eq(gameTransfers.transfer_id, transferId))
         .for("update");
       if (!row) throw new AuthError(404, "Transfer not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { playerId: row.player_id, createdAt: row.created_at });
 
       const [player] = await txn
         .select()

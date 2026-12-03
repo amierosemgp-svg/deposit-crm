@@ -38,7 +38,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { SecurityTab } from "@/components/security-settings";
-import type { ApiKeyRow, User } from "@/lib/types";
+import type { ApiKeyRow, Entity, User } from "@/lib/types";
+import {
+  CS_LIMIT_CHOICES,
+  csEditFits,
+  csLimitLabel,
+  resolveCsLimit,
+  type CsLimit,
+} from "@/lib/cs-limits-shared";
 
 const ROLE_LABELS: Record<string, string> = {
   super_admin: "Super Admin",
@@ -47,7 +54,7 @@ const ROLE_LABELS: Record<string, string> = {
   viewer: "Viewer",
 };
 
-type TabKey = "account" | "security" | "team" | "keys" | "system";
+type TabKey = "account" | "cs" | "security" | "team" | "keys" | "system";
 
 export default function SettingsPage() {
   const me = useStore((s) => s.me);
@@ -60,6 +67,9 @@ export default function SettingsPage() {
   const isAdmin = me?.role === "super_admin";
   const tabs: { key: TabKey; label: string; show: boolean }[] = [
     { key: "account", label: "My Account", show: true },
+    // A leader runs their casinos' CS desks, so how far back those desks
+    // reach is theirs to set (the super admin can set any casino's).
+    { key: "cs", label: "CS Access", show: isAdmin || me?.role === "company_leader" },
     { key: "security", label: "Security", show: isAdmin },
     { key: "team", label: "Team", show: isAdmin },
     { key: "keys", label: "API Keys", show: isAdmin },
@@ -82,7 +92,9 @@ export default function SettingsPage() {
         <p className="text-sm text-muted-foreground mt-1">
           {isAdmin
             ? "Manage your account, sign-in security, team, integration keys and system configuration."
-            : "Your account details, and where you change your password."}
+            : me.role === "company_leader"
+              ? "Your account and password, and how far back your casinos' CS can see and edit."
+              : "Your account details, and where you change your password."}
         </p>
       </div>
 
@@ -104,10 +116,149 @@ export default function SettingsPage() {
       </div>
 
       {tab === "account" && <AccountTab />}
+      {tab === "cs" && <CsAccessTab />}
       {tab === "security" && <SecurityTab />}
       {tab === "team" && <TeamTab />}
       {tab === "keys" && <KeysTab />}
       {tab === "system" && <SystemTab />}
+    </div>
+  );
+}
+
+/* ---------------- CS Access ---------------- */
+
+const NO_LIMIT = "none";
+const toChoice = (h: number | null) => (h === null ? NO_LIMIT : String(h));
+const fromChoice = (v: string) => (v === NO_LIMIT ? null : Number(v));
+const CHOICE_ITEMS = CS_LIMIT_CHOICES.map((c) => ({ value: toChoice(c.hours), label: c.label }));
+
+/**
+ * Per casino: how far back its CS desk sees, and how far back it may still
+ * change a row. Leaders and admins are never limited by these.
+ */
+function CsAccessTab() {
+  const settings = useStore((s) => s.settings);
+  const entities = useStore((s) => s.entities);
+  const casinos = useMemo(
+    () =>
+      entities
+        .filter((e) => e.entity_type === "company" && e.status === "active")
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [entities],
+  );
+  const map = settings.cs_limits_by_company;
+
+  return (
+    <div className="space-y-4">
+      <Card className="p-5">
+        <h2 className="text-sm font-semibold">CS access</h2>
+        <p className="mt-1 text-xs text-muted-foreground">
+          For each casino: how far back its CS can <b>see</b> deposits, withdrawals, transfers and
+          free credits, and how far back they can still <b>edit or delete</b> them. Editing can&apos;t
+          reach further back than seeing. Older rows are a leader&apos;s to correct. A casino left
+          alone: CS see this month (from the 1st) and edit the last 24 hours. Leaders and admins always see and edit everything.
+        </p>
+      </Card>
+      <Card className="overflow-hidden p-0">
+        {casinos.length === 0 ? (
+          <div className="p-5 text-sm text-muted-foreground">No casinos.</div>
+        ) : (
+          <div className="divide-y divide-border">
+            <div className="hidden grid-cols-[1fr_10rem_10rem_6rem] gap-3 bg-muted/40 px-5 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground sm:grid">
+              <span>Casino</span>
+              <span>CS can see</span>
+              <span>CS can edit</span>
+              <span />
+            </div>
+            {casinos.map((c) => (
+              <CsLimitRow key={c.entity_id} casino={c} saved={resolveCsLimit(map, c.entity_id)} />
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+function CsLimitRow({ casino, saved }: { casino: Entity; saved: CsLimit }) {
+  const refresh = useStore((s) => s.refresh);
+  const savedSig = `${saved.view_hours}/${saved.edit_hours}`;
+  const [view, setView] = useState(toChoice(saved.view_hours));
+  const [edit, setEdit] = useState(toChoice(saved.edit_hours));
+  const [synced, setSynced] = useState(savedSig);
+  if (savedSig !== synced) {
+    setSynced(savedSig);
+    setView(toChoice(saved.view_hours));
+    setEdit(toChoice(saved.edit_hours));
+  }
+  const [busy, setBusy] = useState(false);
+
+  const viewHours = fromChoice(view);
+  // Editing can't reach past what CS can open.
+  const editItems = CHOICE_ITEMS.filter((i) => csEditFits(viewHours, fromChoice(i.value)));
+  const dirty = view !== toChoice(saved.view_hours) || edit !== toChoice(saved.edit_hours);
+
+  function pickView(v: string) {
+    setView(v);
+    if (!csEditFits(fromChoice(v), fromChoice(edit))) setEdit(v);
+  }
+
+  async function save() {
+    setBusy(true);
+    const res = await fetch("/api/settings/cs-limits", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        company_id: casino.entity_id,
+        view_hours: fromChoice(view),
+        edit_hours: fromChoice(edit),
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    setBusy(false);
+    if (!res.ok) return void toast.error(data?.error ?? "Could not save");
+    toast.success(
+      `${casino.name}: CS see ${csLimitLabel(fromChoice(view))}, edit ${csLimitLabel(fromChoice(edit))}`,
+    );
+    await refresh();
+  }
+
+  return (
+    <div className="grid grid-cols-2 items-center gap-3 px-5 py-3 sm:grid-cols-[1fr_10rem_10rem_6rem]">
+      <span className="col-span-2 truncate text-sm font-medium sm:col-span-1">{casino.name}</span>
+      <Select value={view} onValueChange={(v) => v && pickView(v)} items={CHOICE_ITEMS}>
+        <SelectTrigger className="h-8 w-full cursor-pointer text-[13px]" aria-label={`${casino.name}: CS can see`}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {CHOICE_ITEMS.map((i) => (
+            <SelectItem key={i.value} value={i.value} className="cursor-pointer">
+              {i.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select value={edit} onValueChange={(v) => v && setEdit(v)} items={editItems}>
+        <SelectTrigger className="h-8 w-full cursor-pointer text-[13px]" aria-label={`${casino.name}: CS can edit`}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {editItems.map((i) => (
+            <SelectItem key={i.value} value={i.value} className="cursor-pointer">
+              {i.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Button
+        size="sm"
+        variant="outline"
+        className="col-span-2 cursor-pointer sm:col-span-1"
+        disabled={!dirty || busy}
+        onClick={save}
+      >
+        {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
+      </Button>
     </div>
   );
 }

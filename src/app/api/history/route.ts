@@ -1,9 +1,8 @@
-import { csCutoff } from "@/lib/report-sql";
+import { csViewWhere } from "@/lib/cs-limits";
 import {
   and,
   desc,
   eq,
-  gte,
   ilike,
   inArray,
   isNull,
@@ -83,9 +82,9 @@ export async function GET(request: Request) {
 
     const conds: SQL[] = [];
 
-    // CS agents' look-back window (see csCutoff).
-    const cutoff = csCutoff(user);
-    if (cutoff) conds.push(gte(transactions.created_at, cutoff));
+    // CS agents' look-back window, per casino (see lib/cs-limits).
+    const csView = await csViewWhere(user, transactions.entity_id, transactions.created_at);
+    if (csView) conds.push(csView);
 
     // When narrowed to specific companies, only rows for players in those
     // companies are visible (system/null-player events are excluded). A fully
