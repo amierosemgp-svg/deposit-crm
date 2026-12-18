@@ -9,7 +9,7 @@ import { BotError, botErrorResponse, jsonError, withdrawalJson } from "@/lib/bot
 
 /**
  * POST /api/bot/withdrawals/:id/pull — atomically deducts the player's game
- * balance (up to the requested amount) and moves the withdrawal to
+ * balance by the requested amount and moves the withdrawal to
  * credits_pulled. Same logic as the internal route; a casino-scoped key only
  * reaches its own casino's withdrawals.
  */
@@ -59,11 +59,13 @@ export async function POST(
         .where(creditWhere(row.player_id, row.game_name, login))
         .for("update");
       const balance = credit?.current_balance ?? 0;
-      // A withdraw-all takes the lot; a fixed request takes what it asked for,
-      // capped by what is actually there.
+      // A fixed request takes exactly what CS keyed. It is NOT capped by our
+      // cached balance: the agent syncs the provider balance after it has
+      // already pulled, so the cache holds the leftover (0.18 of a 400 pull)
+      // and capping by it booked the leftover as the pull. A withdraw-all has
+      // no keyed figure, so it still takes the cached balance.
       const pulled =
-        reported ??
-        (row.withdraw_all ? balance : Math.min(balance, row.requested_amount));
+        reported ?? (row.withdraw_all ? balance : row.requested_amount);
       if (pulled <= 0) {
         throw new BotError(422, `No ${row.game_name} balance to pull for this player`);
       }
