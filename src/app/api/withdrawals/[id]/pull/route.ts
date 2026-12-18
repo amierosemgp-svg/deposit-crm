@@ -9,7 +9,7 @@ import { jsonError } from "@/lib/api-helpers";
 
 /**
  * POST /api/withdrawals/:id/pull — auto pull-back.
- * Atomically deducts the player's game balance (up to the requested amount)
+ * Atomically books the requested amount as pulled (wallet debited up to its balance)
  * and moves the withdrawal to credits_pulled.
  */
 export async function POST(
@@ -65,11 +65,12 @@ export async function POST(
         .where(creditWhere(row.player_id, row.game_name, login))
         .for("update");
       const balance = credit?.current_balance ?? 0;
-      // A withdraw-all takes the lot; a fixed request takes what it asked for,
-      // capped by what is actually there.
-      const pulled = row.withdraw_all
-        ? balance
-        : Math.min(balance, row.requested_amount);
+      // A fixed request takes exactly what CS keyed. Our cached balance is
+      // often behind the provider (a win since the last sync), so capping by
+      // it booked 50.05 of a 410 pull. Only the wallet debit is capped — the
+      // wallet never goes negative. A withdraw-all still takes the cache.
+      const pulled = row.withdraw_all ? balance : row.requested_amount;
+      const debited = Math.min(balance, pulled);
       if (pulled <= 0) {
         throw new AuthError(422, `No ${row.game_name} balance to pull for this player`);
       }
@@ -78,7 +79,7 @@ export async function POST(
       await txn
         .update(gameCredits)
         .set({
-          current_balance: +(balance - pulled).toFixed(2),
+          current_balance: +(balance - debited).toFixed(2),
           last_updated_at: nowIso,
         })
         .where(creditWhere(row.player_id, row.game_name, login));
@@ -116,10 +117,10 @@ export async function POST(
         details: {
           requested: row.requested_amount,
           balance_before: balance,
-          // What left the wallet — all of `pulled`, since it is capped at the
-          // balance. A correction or delete reads this to know what to give
-          // back (see walletDebitedByPull).
-          wallet_debited: pulled,
+          // What left the wallet — `pulled` capped at the balance. A
+          // correction or delete reads this to know what to give back (see
+          // walletDebitedByPull).
+          wallet_debited: debited,
         },
       });
 
