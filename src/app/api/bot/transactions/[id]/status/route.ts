@@ -15,6 +15,7 @@ import { BotError, botErrorResponse, jsonError } from "@/lib/bot-crud";
 import { maybeCreateReferralBonus } from "@/lib/referral";
 import { balanceSyncedSince, canonicalise } from "@/lib/game-name";
 import { CREDIT_CONFLICT_TARGET, resolveGameLogin } from "@/lib/game-credits";
+import { moveBankBalance } from "@/lib/bank-balance";
 
 /** Allowed forward transitions the agent may drive. */
 const ALLOWED: Record<string, string[]> = {
@@ -40,7 +41,8 @@ const bodySchema = z.object({
  *
  * The `completed` transition is where the CRM books the deposit — it credits
  * the player's game balance (+total), deducts the company BO pool (when one
- * exists), and bumps the player's total_deposits, all atomically. Every other
+ * exists), credits the receiving bank (+deposit), and bumps the player's
+ * total_deposits, all atomically. Every other
  * transition (approved/processing/failed) is a pure status change with no money
  * movement, so a `failed` top-up leaves nothing to reverse.
  */
@@ -174,6 +176,17 @@ export async function PATCH(
               })
               .where(eq(providerBoAccounts.bo_account_id, bo.bo_account_id));
           }
+        }
+
+        // The bank that took the money goes up by what the player paid — the
+        // deposit, never the bonus. CS's completion path (completeManualDeposit)
+        // always did this; the agent's did not, so every deposit the agent
+        // completed left the bank short by its amount.
+        if (locked.received_into_account_id !== null) {
+          await moveBankBalance(txn, {
+            accountId: locked.received_into_account_id,
+            delta: locked.deposit_amount,
+          });
         }
 
         // The credit itself — unless the agent's sync already carried it.
