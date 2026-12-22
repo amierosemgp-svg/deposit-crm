@@ -26,6 +26,7 @@ import {
 import { StatusBadge } from "./status-badge";
 import { GameAccountHistory } from "./game-account-history";
 import { AutoAssignGameButton } from "./auto-assign-game-button";
+import { BotGameActions } from "./bot-game-actions";
 import { PlayerTransactionsTab } from "./player-transactions-tab";
 import { ReferralTab } from "./referral-tab";
 import { ReferralBonusTab } from "./referral-bonus-tab";
@@ -815,6 +816,7 @@ export function PlayerProfileModal({
                                       <AutoAssignGameButton playerId={player.player_id} />
                                     </div>
                                   )}
+                                  {!isViewer && <BotGameActions playerId={player.player_id} />}
                                   {gameFormOpen && (
                                     <div className="mb-2 rounded-md border bg-muted/20 p-3 space-y-2">
                                       <div className="grid grid-cols-2 gap-2">

@@ -164,7 +164,13 @@ export const botEventLevelEnum = pgEnum("bot_event_level", [
  * kiosk balance, re-read a provider back-office) belongs in the same queue and
  * should not need a second table.
  */
-export const botCommandEnum = pgEnum("bot_command", ["crawl_bank"]);
+export const botCommandEnum = pgEnum("bot_command", [
+  "crawl_bank",
+  // Read one player's balance in one game. Moves nothing.
+  "check_balance",
+  // Open a new player account in one game; the CRM links the username.
+  "create_player",
+]);
 
 /**
  * An on-demand command's lifecycle:
@@ -1935,6 +1941,13 @@ export const botCommands = pgTable("bot_commands", {
   command_id: serial("command_id").primaryKey(),
   command: botCommandEnum("command").notNull(),
   status: botCommandStatusEnum("status").notNull().default("pending"),
+  // check_balance / create_player: the player the command is about, and for a
+  // check raised from a withdrawal, that withdrawal.
+  player_id: integer("player_id").references(() => players.player_id),
+  withdrawal_id: integer("withdrawal_id").references(() => withdrawals.withdrawal_id),
+  // The command's inputs: game, game_username, kiosk_id, and for create_player
+  // password / name / tel. The password is blanked once the command ends.
+  params: jsonb("params").$type<Record<string, unknown>>(),
   // Null = every active deposit account in scope. Set to crawl one account.
   bank_account_id: integer("bank_account_id").references(
     () => bankAccounts.account_id,

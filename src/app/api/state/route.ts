@@ -37,7 +37,7 @@ import {
 } from "@/lib/api-helpers";
 import { poolStock } from "@/lib/game-account-pool";
 import { casinosOfLeaders } from "@/lib/leader-casinos";
-import { expireStaleBotCommands } from "@/lib/bot-commands";
+import { botCommandJson, expireStaleBotCommands } from "@/lib/bot-commands";
 
 /** Members per company, per scope, for MEMBER_COUNTS_TTL_MS — see the GET. */
 const MEMBER_COUNTS_TTL_MS = 60_000;
@@ -521,15 +521,21 @@ export async function GET() {
         .select()
         .from(botCommands)
         .where(
-          user.companyIds === null
-            ? undefined
-            : or(
-                isNull(botCommands.company_entity_id),
-                inArray(
-                  botCommands.company_entity_id,
-                  companyIds.length ? companyIds : [-1],
+          and(
+            // Crawls only: the per-player balance checks and account requests
+            // are read on the player's profile, and twenty of them would push
+            // the crawl in flight out of this tail.
+            eq(botCommands.command, "crawl_bank"),
+            user.companyIds === null
+              ? undefined
+              : or(
+                  isNull(botCommands.company_entity_id),
+                  inArray(
+                    botCommands.company_entity_id,
+                    companyIds.length ? companyIds : [-1],
+                  ),
                 ),
-              ),
+          ),
         )
         .orderBy(desc(botCommands.command_id))
         .limit(20),
@@ -648,7 +654,9 @@ export async function GET() {
       expenses: scopedExpenses,
       claims: scopedClaims,
       botHealth: bots,
-      botCommands: scopedCommands,
+      // Through botCommandJson, never raw: a create_player row carries the new
+      // account's password until the bot finishes, and it is not CS's to see here.
+      botCommands: scopedCommands.map((c) => botCommandJson(c)),
       // Counts only — how many pre-registered accounts are left per game, so
       // the UI can warn before the pool runs dry. The accounts themselves are
       // never shipped to the browser.

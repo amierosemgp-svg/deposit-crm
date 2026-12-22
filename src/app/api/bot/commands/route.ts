@@ -6,10 +6,10 @@ import { bankAccountJson, jsonError } from "@/lib/bot-crud";
 import { botCommandJson, expireStaleBotCommands } from "@/lib/bot-commands";
 
 const STATUSES = ["pending", "running", "completed", "failed", "expired"] as const;
-const COMMANDS = ["crawl_bank"] as const;
+const COMMANDS = ["crawl_bank", "check_balance", "create_player"] as const;
 
 /**
- * GET /api/bot/commands?status=pending&command=crawl_bank&limit=
+ * GET /api/bot/commands?status=pending&command=crawl_bank|check_balance|create_player&limit=
  *
  * The agent's inbox: work the CRM has asked for on demand, oldest first. Poll
  * it on your normal cycle (~30s is plenty — a command lives for 10 minutes),
@@ -23,7 +23,12 @@ const COMMANDS = ["crawl_bank"] as const;
  * one that is still worth doing — you will never be given a crawl someone asked
  * for hours ago while you were down.
  *
- * `targets` is included on each row so you don't have to fetch bank accounts
+ * check_balance / create_player carry their inputs in `params` (a JSON object:
+ * game, game_username, kiosk_id, player_id, withdrawal_id; for create_player
+ * also password, name, tel). The password is only ever served here, and is
+ * blanked once the command ends.
+ *
+ * `targets` is included on each crawl_bank row so you don't have to fetch bank accounts
  * separately: it is the resolved list of active deposit accounts to read, with
  * the same login fields /api/bot/bank-accounts returns.
  */
@@ -83,8 +88,9 @@ export async function GET(request: Request) {
 
   const commands = await Promise.all(
     rows.map(async (row) => ({
-      ...botCommandJson(row),
-      targets: await resolveTargets(row, auth.companyId),
+      ...botCommandJson(row, { withSecrets: true }),
+      targets:
+        row.command === "crawl_bank" ? await resolveTargets(row, auth.companyId) : [],
     })),
   );
 
