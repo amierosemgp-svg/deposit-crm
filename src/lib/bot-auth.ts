@@ -19,6 +19,14 @@ export type BotAuthResult =
  * Optionally enforces the key's IP allowlist (when configured).
  */
 export async function requireBotKey(request: Request): Promise<BotAuthResult> {
+  return requireApiKey(request, "bot");
+}
+
+/** The same key check for either kind of key; see apiKeys.scope. */
+export async function requireApiKey(
+  request: Request,
+  scope: "bot" | "support_read",
+): Promise<BotAuthResult> {
   // Emergency kill switch: the whole bot API answers with the wipe order —
   // even to valid keys — so every agent learns to stop and self-clean on its
   // very next poll, whatever endpoint that happens to be.
@@ -50,6 +58,18 @@ export async function requireBotKey(request: Request): Promise<BotAuthResult> {
     return {
       ok: false,
       response: Response.json({ error: "Invalid API key" }, { status: 401 }),
+    };
+  }
+
+  // A read-only support key must never reach the agent API, which moves money
+  // — and an agent key has no business in the support API.
+  if (key.scope !== scope) {
+    return {
+      ok: false,
+      response: Response.json(
+        { error: "This API key is not allowed to use this API" },
+        { status: 403 },
+      ),
     };
   }
 
