@@ -56,6 +56,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, Loader2 } from "lucide-react";
+import { moveRange, rowMapBetween } from "@/lib/sheet-rows";
 import { cn } from "@/lib/utils";
 
 /**
@@ -160,6 +161,8 @@ type Editing = CellPos & {
    * with the current value highlighted, and typing starts filtering.
    */
   browse: boolean;
+  /** The saved row being edited, or null for an entry row. */
+  rowId: string | number | null;
 };
 
 function colLetter(index: number): string {
@@ -1131,6 +1134,8 @@ export function SheetGrid({
    * without ever touching the mouse. Cleared by arrows, clicks and Escape.
    */
   const tabOriginRef = useRef<CellPos | null>(null);
+  /** Cell whose list opens once the editor now closing has unmounted. */
+  const pendingOpenRef = useRef<CellPos | null>(null);
   /**
    * True once the current edit session has been resolved (committed or
    * cancelled). The editor input blurs when it unmounts, and that blur handler
@@ -1143,6 +1148,71 @@ export function SheetGrid({
   const nRows = rows.length + drafts.length;
   const nCols = columns.length;
   const draftStart = rows.length;
+
+  /**
+   * Rows arrived or left (a save, the poll, a filter): carry the selection and
+   * any open editor along with the row they are on.
+   *
+   * Done while rendering, not in an effect, so there is no moment on screen —
+   * and no keystroke — where the old number points at somebody else's row.
+   */
+  const [placedRows, setPlacedRows] = useState(rows);
+  /** Counts edits dropped because their saved row left the sheet. */
+  const [droppedEdits, setDroppedEdits] = useState(0);
+  if (placedRows !== rows) {
+    setPlacedRows(rows);
+    const map = rowMapBetween(placedRows, rows);
+    if (map) {
+      const held = heldRanges.flatMap((b) => moveRange(b, map));
+      if (sel) {
+        const e = ext ?? sel;
+        const live = moveRange(
+          {
+            r1: Math.min(sel.r, e.r),
+            r2: Math.max(sel.r, e.r),
+            c1: Math.min(sel.c, e.c),
+            c2: Math.max(sel.c, e.c),
+          },
+          map,
+        );
+        const selR = map(sel.r);
+        const extR = map(e.r);
+        const whole =
+          selR !== null &&
+          extR !== null &&
+          live.length === 1 &&
+          live[0].r1 === Math.min(selR, extR) &&
+          live[0].r2 === Math.max(selR, extR);
+        if (whole) {
+          setSel({ r: selR, c: sel.c });
+          if (ext) setExt({ r: extR, c: ext.c });
+        } else {
+          held.push(...live);
+          const r = selR ?? held.at(-1)?.r2;
+          setSel(r === undefined ? null : { r, c: sel.c });
+          setExt(null);
+        }
+      }
+      if (heldRanges.length || held.length) setHeldRanges(held);
+      if (editing) {
+        const r = map(editing.r);
+        setEditing(r === null ? null : { ...editing, r });
+        if (r === null) setDroppedEdits((n) => n + 1);
+      }
+    }
+  }
+  /** The same for the row numbers kept in refs, once the new rows are in. */
+  const refRowsRef = useRef(rows);
+  useLayoutEffect(() => {
+    const map = rowMapBetween(refRowsRef.current, rows);
+    refRowsRef.current = rows;
+    if (!map) return;
+    for (const ref of [tabOriginRef, pendingOpenRef]) {
+      if (!ref.current) continue;
+      const r = map(ref.current.r);
+      ref.current = r === null ? null : { r, c: ref.current.c };
+    }
+  }, [rows]);
 
   // ---- infinite scroll over the committed rows ----
 
@@ -1171,6 +1241,17 @@ export function SheetGrid({
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
     noticeTimer.current = setTimeout(() => setNotice(null), 3500);
   }, []);
+
+  useEffect(() => {
+    if (!droppedEdits) return;
+    editDoneRef.current = true;
+    containerRef.current?.focus();
+    const t = setTimeout(
+      () => flash("That row left the sheet while you were typing, so nothing was changed."),
+      0,
+    );
+    return () => clearTimeout(t);
+  }, [droppedEdits, flash]);
 
   const cellValue = useCallback(
     (r: number, c: number): string =>
@@ -1695,15 +1776,24 @@ export function SheetGrid({
             : ((r < draftStart ? committedEditValue?.(r, c) : undefined) ?? cellValue(r, c)),
         replace: seed !== undefined,
         browse,
+        rowId: r < draftStart ? rows[r].id : null,
       });
     },
-    [readOnly, draftStart, cellValue, flash, committedEditable, committedEditValue, onEditStart, entryColumns],
+    [readOnly, rows, draftStart, cellValue, flash, committedEditable, committedEditValue, onEditStart, entryColumns],
   );
 
   const commitWith = useCallback(
     (value: string, move: "down" | "right" | "left" | "up" | "none") => {
       if (!editing || editDoneRef.current) return;
       editDoneRef.current = true;
+      if ((rows[editing.r]?.id ?? null) !== editing.rowId) {
+        // Backstop: what was typed belongs to another row than the one at this
+        // number. Losing it is a retype; writing it is a wrong deposit.
+        setEditing(null);
+        containerRef.current?.focus();
+        flash("The sheet moved while you were typing, so nothing was changed. Please type it again.");
+        return;
+      }
       if (editing.r < draftStart) {
         // In-place edit of a committed cell — hand it to the parent, and only
         // when it actually changed (a click-away commit shouldn't PATCH).
@@ -1739,7 +1829,7 @@ export function SheetGrid({
         moveTo(editing.r, editing.c - 1);
       }
     },
-    [editing, draftStart, rows, onCommittedEdit, setDraftCell, moveTo, pushStep],
+    [editing, draftStart, rows, onCommittedEdit, setDraftCell, moveTo, pushStep, flash],
   );
 
   /** Commit whatever is currently typed in the editor. */
@@ -1812,7 +1902,6 @@ export function SheetGrid({
    * Landing on a cell never opens the list by itself — like Excel, the list
    * waits for the user to ask for it, so arrowing across a row stays quiet.
    */
-  const pendingOpenRef = useRef<CellPos | null>(null);
   const openDropdown = useCallback(
     (r: number, c: number) => {
       if (editing) {

@@ -12,9 +12,11 @@
  * the keyboard model.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { applyDepositPatch, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
 import { bonusOn } from "@/lib/bonus-math";
+import { restoreDrafts } from "@/lib/sheet-rows";
 import { canActOnClaim } from "@/lib/claims";
 import { formatClock, formatRelative, formatRM } from "@/lib/format";
 import { byBankOrder } from "@/lib/bank-order";
@@ -1613,7 +1615,16 @@ export default function TransactionsPage() {
   const [commitErrors, setCommitErrors] = useState<Map<string, string>>(new Map());
 
   const drafts = draftsByTab[tab];
-  const draftsRaw = drafts;
+  /** The entry rows as last drawn, for a save that has been waiting on the network. */
+  const draftsRef = useRef(draftsByTab);
+  useLayoutEffect(() => {
+    draftsRef.current = draftsByTab;
+  }, [draftsByTab]);
+  /** Entry rows under the grid's selection, by index. */
+  const selectedDraftsRef = useRef<number[]>([]);
+  const onSelectedDraftsChange = useCallback((indices: number[]) => {
+    selectedDraftsRef.current = indices;
+  }, []);
 
   // ---- lookups ----
 
@@ -4899,18 +4910,13 @@ export default function TransactionsPage() {
      *
      * The shortcut is caught on window before the editor sees it, so without
      * this the row is parsed as it was one keystroke ago — which is why typing
-     * an amount and pressing ⌘S reported "Bad amount """. The flush writes it
-     * into the grid's state and hands it back, because that state update won't
-     * be visible to this call.
+     * an amount and pressing ⌘S reported "Bad amount """. Flushed synchronously
+     * so the grid files it as its own step, and draftsRef holds it on return.
      */
-    const pending = flushEdit.current?.() ?? null;
-    const drafts = pending
-      ? draftsRaw.map((d, i) =>
-          i === pending.draftIndex
-            ? d.map((v, c) => (c === pending.col ? pending.value : v))
-            : d,
-        )
-      : draftsRaw;
+    flushSync(() => {
+      flushEdit.current?.();
+    });
+    let drafts = draftsRef.current[tab];
 
     /**
      * Resolve any member code we have not met before saving.
@@ -4935,6 +4941,9 @@ export default function TransactionsPage() {
             searchPlayers(code, { companyId: selectedCompanyId, limit: 5 }),
           ),
         );
+        // The desk may have kept typing while that was out. No second flush:
+        // it would cut a "50" being typed into a "5" and a "0".
+        drafts = draftsRef.current[tab];
       }
     }
 
@@ -4959,6 +4968,18 @@ export default function TransactionsPage() {
       return;
     }
     setSaving(true);
+    /**
+     * The rows being sent leave the entry area now, not when the server
+     * answers. Whatever is typed from here on is a new row this save knows
+     * nothing about, so finishing it must not write the entry area back.
+     * Blanked in place rather than removed: the rows below stay where they
+     * are, under a cursor that may already be typing in one.
+     */
+    const sent = new Set(jobs.map((j) => j.i));
+    setDraftsByTab((prev) => ({
+      ...prev,
+      [tab]: padDrafts(prev[tab].map((d, i) => (sent.has(i) ? blankRow(tab) : d)), tab),
+    }));
     const path = COMMIT_PATH[tab];
     const succeeded = new Set<number>();
     const failures = new Map<string, string>(commitErrors);
@@ -4975,8 +4996,16 @@ export default function TransactionsPage() {
         failures.set(draftKey(job.d), res.error ?? "Save failed");
       }
     }
-    const remaining = drafts.filter((_, i) => !succeeded.has(i));
-    setDraftsByTab((prev) => ({ ...prev, [tab]: padDrafts(remaining, tab) }));
+    const rejected = jobs.filter((j) => !succeeded.has(j.i)).map((j) => j.d);
+    if (rejected.length) {
+      setDraftsByTab((prev) => ({
+        ...prev,
+        [tab]: padDrafts(
+          restoreDrafts(prev[tab], rejected, (d) => isBlankDraft(tab, d), selectedDraftsRef.current),
+          tab,
+        ),
+      }));
+    }
     setCommitErrors(failures);
     setSaving(false);
     await Promise.all([refresh(), loadLedgers(), loadRangeRows(tab)]);
@@ -5019,7 +5048,7 @@ export default function TransactionsPage() {
       savingRef.current = false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [saving, isViewer, draftsRaw, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, loadRangeRows, playerByCode, searchPlayers, selectedCompanyId]);
+  }, [saving, isViewer, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, loadRangeRows, playerByCode, searchPlayers, selectedCompanyId]);
 
   // Cmd/Ctrl+S saves the ready entry rows from anywhere on the page — and
   // preventDefault stops the browser's own "save this page" dialog.
@@ -5882,6 +5911,7 @@ export default function TransactionsPage() {
         committedEditValue={committedEditValue}
         onCommittedEdit={onCommittedEdit}
         onSelectedRowsChange={setSelectedIds}
+        onSelectedDraftsChange={onSelectedDraftsChange}
         draftSuggestions={draftSuggestions}
         suggestionQuery={suggestionQuery}
         onSuggestionAction={onSuggestionAction}
