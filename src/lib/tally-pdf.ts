@@ -18,9 +18,9 @@ import {
  * The morning tally as one PDF per CRM leader, attached to the email.
  *
  * A leader (Abdullah Club, Bonus Bear…) runs one or more casinos; their PDF
- * has a page section per casino: the email's text as-is, then what the email
- * leaves out — the day's items with bank, product, sheet row and CRM status,
- * every day of the month so far side by side, and everything still open.
+ * has a page section per casino: the problems first — the day's items and
+ * everything still open, with bank, product, sheet row and CRM status — then
+ * the email's text as-is and every day of the month so far side by side.
  *
  * pdf-lib draws with the PDF's built-in Helvetica: no font files to bundle,
  * which keeps it working on Vercel. That font only covers Windows-1252, so
@@ -471,17 +471,8 @@ function casinoSection(w: Writer, o: CasinoOutcome, day: string, first: boolean)
   const late = onDay.filter((f) => !needsAction(f));
   const older = byProblem(data.findings.filter((f) => findingDay(f) < day && needsAction(f)));
 
-  w.heading("As in the email");
-  w.quote(o.text.split("\n"));
-
-  w.heading(`Day totals · ${dayLabel(day)}`);
-  dayTotals(w, data, day);
-
-  if (data.banks) {
-    w.heading(`Bank balances · as they stood at ${myt(data.banksAt)} (when this ran)`);
-    bankBalances(w, data.banks);
-  }
-
+  // What needs someone to act comes first, so it's seen without scrolling
+  // (managers asked); the totals and the email's text, for reference, follow.
   w.heading(`To check · ${dayLabel(day)} (${today.length})`);
   if (today.length) {
     w.table(ITEM_COLS, today.map(itemRow));
@@ -490,14 +481,6 @@ function casinoSection(w: Writer, o: CasinoOutcome, day: string, first: boolean)
     w.text("Every row matches.", { color: OK });
   }
 
-  if (late.length) {
-    w.heading(`Keyed in late, now matched · no action (${late.length})`);
-    w.table(ITEM_COLS, late.map(itemRow));
-  }
-
-  w.heading(`Month to date · ${shortDate(data.monthStart)} to ${shortDate(day)}`);
-  monthToDate(w, data, day);
-
   w.heading(`Still open from earlier this month (${older.length})`);
   if (older.length) {
     w.table(ITEM_COLS, older.map(itemRow));
@@ -505,8 +488,31 @@ function casinoSection(w: Writer, o: CasinoOutcome, day: string, first: boolean)
   } else {
     w.text("Nothing.", { color: OK });
   }
-  // Notes (withdrawals not checked, last month's sheet missing) are already
-  // in the email's text at the top of the section.
+
+  const bankTable = (banks: BankLine[]) => {
+    w.heading(`Bank balances · as they stood at ${myt(data.banksAt)} (when this ran)`);
+    bankBalances(w, banks);
+  };
+  // Up with the problems when a balance differs; with the totals when all agree.
+  if (data.banks && o.banksDiffer) bankTable(data.banks);
+
+  w.heading("As in the email");
+  w.quote(o.text.split("\n"));
+
+  w.heading(`Day totals · ${dayLabel(day)}`);
+  dayTotals(w, data, day);
+
+  if (data.banks && !o.banksDiffer) bankTable(data.banks);
+
+  if (late.length) {
+    w.heading(`Keyed in late, now matched · no action (${late.length})`);
+    w.table(ITEM_COLS, late.map(itemRow));
+  }
+
+  w.heading(`Month to date · ${shortDate(data.monthStart)} to ${shortDate(day)}`);
+  monthToDate(w, data, day);
+  // Notes (withdrawals not checked, last month's sheet missing) are in the
+  // email's text above.
 }
 
 /** Malaysian wall-clock time, "2 Oct 2026 06:00". */
@@ -556,8 +562,8 @@ export async function buildLeaderPdf(leader: Leader, day: string, outcomes: Casi
   );
   w.space(6);
   w.text(
-    "Each casino follows: the email's text, the day's totals, every item to check with its sheet row and " +
-      "CRM entry, the month so far day by day, and anything still open.",
+    "Each casino follows: every item to check and anything still open, with its sheet row and CRM entry, " +
+      "then the email's text, the day's totals and the month so far day by day.",
     { size: 8.5, color: MUTED },
   );
 
