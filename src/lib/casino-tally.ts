@@ -10,6 +10,7 @@ import {
   dayLabel,
   findingDay,
   loadCrmBanks,
+  loadCrmExpenses,
   loadCrmFreeCredit,
   loadCrmRows,
   needsAction,
@@ -18,6 +19,7 @@ import {
   parseFreeCreditTab,
   parseTab,
   reconcile,
+  setAside,
   type BankLine,
   type CrmRow,
   type DayTotal,
@@ -324,10 +326,21 @@ export async function runTally(
     }
   }
 
-  const crm = (await loadCrmRows(db, entityId, addDays(monthStart, -MARGIN_DAYS), addDays(day, 3))).filter(
+  let crm = (await loadCrmRows(db, entityId, addDays(monthStart, -MARGIN_DAYS), addDays(day, 3))).filter(
     (c) => withdrawals || c.kind === "deposit",
   );
-  const findings = reconcile(sheet, crm, monthStart, day);
+  let findings = reconcile(sheet, crm, monthStart, day);
+  // Reversed wrong entries, and sheet rows that are CRM expenses, are taken
+  // out of both the comparison and the totals; then everything is matched again.
+  const aside = setAside(
+    findings,
+    await loadCrmExpenses(db, entityId, addDays(monthStart, -MARGIN_DAYS), addDays(day, 3)),
+  );
+  if (aside.sheet.size || aside.crm.size) {
+    sheet = sheet.filter((r) => !aside.sheet.has(r));
+    crm = crm.filter((c) => !aside.crm.has(c));
+    findings = reconcile(sheet, crm, monthStart, day);
+  }
 
   // Free credit is compared as day totals, from this month's file only.
   let fcSheet: DayTotal[] | null = null;
