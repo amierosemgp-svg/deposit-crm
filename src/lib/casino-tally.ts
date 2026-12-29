@@ -108,8 +108,13 @@ export const TALLY_COMPANIES: TallyCompany[] = [
   },
 ];
 
-/** How far across a month boundary an entry can sit and still pair up. */
-const MARGIN_DAYS = 2;
+/**
+ * How far back into last month entries are read, on both sides, so this
+ * month's can pair with them. Not just the edge: a night's deposits keyed into
+ * the CRM in a batch at 05:15 on the 1st are on last month's sheet, and a
+ * missing row can be keyed in days later.
+ */
+const MARGIN_DAYS = 15;
 
 const addDays = (day: string, n: number) =>
   new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400_000).toISOString().slice(0, 10);
@@ -298,11 +303,13 @@ export async function runTally(
     );
   }
 
-  // Early in the month, last month's final rows are needed so a CRM entry just
-  // after midnight on the 1st finds its sheet row. A monthly casino keeps them
-  // in last month's file; a fixed sheet has them in the same one. Only for
-  // pairing: nothing before monthStart is reported.
-  if (day < addDays(monthStart, MARGIN_DAYS)) {
+  // Last month's final rows, so a CRM entry early this month finds its sheet
+  // row. Read on every run, not only the first days: a pair made on the 1st
+  // must still be one on the 28th, or the CRM entry turns up again as "not on
+  // the sheet". A monthly casino keeps them in last month's file; a fixed
+  // sheet has them in the same one. Only for pairing: nothing before
+  // monthStart is reported.
+  {
     const edge = addDays(monthStart, -MARGIN_DAYS);
     try {
       let prev = file;
@@ -313,7 +320,7 @@ export async function runTally(
       }
       sheet.push(...prev.parse(py, pm).filter((r) => r.day >= edge && (withdrawals || r.kind === "deposit")));
     } catch {
-      notes.push(`(${MONTHS[pm - 1]} sheet not found; entries just after midnight on the 1st may show.)`);
+      notes.push(`(${MONTHS[pm - 1]} sheet not found; ${MONTHS[pm - 1]} entries keyed into the CRM this month may show.)`);
     }
   }
 
