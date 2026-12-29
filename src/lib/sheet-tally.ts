@@ -461,6 +461,17 @@ function minutes(day: string, time: string | null): number {
   return Date.UTC(y, m - 1, d, hh, mm) / 60000;
 }
 
+/**
+ * A member code as compared, not as shown. CS sometimes types stray symbols
+ * on the sheet ("ABC123*", "ABC123**") for a CRM username "ABC123"; that's the
+ * same player, so codes are compared on letters and digits only. Safe because
+ * CRM usernames are letters and digits (bar a few keyed as dates, "4/12/2026"):
+ * no two players in one casino squash to the same key (checked against prod,
+ * Dec 2026). Every comparison of codes goes through here so they can't drift.
+ */
+const codeKey = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+const sameCode = (s: SheetRow, c: CrmRow) => codeKey(s.code) === codeKey(c.code);
+
 /** The bonus was keyed differently. A sheet without a Bonus column never differs. */
 const bonusDiffers = (s: SheetRow, c: CrmRow) => s.bonusCents != null && s.bonusCents !== c.bonusCents;
 
@@ -478,12 +489,12 @@ function gap(a: { day: string; time: string | null }, b: { day: string; time: st
 function pairUp(sheet: SheetRow[], crm: CrmRow[]) {
   const byKey = new Map<string, CrmRow[]>();
   for (const c of crm) {
-    const k = `${c.kind}|${c.code}|${c.cents}`;
+    const k = `${c.kind}|${codeKey(c.code)}|${c.cents}`;
     byKey.set(k, [...(byKey.get(k) ?? []), c]);
   }
   const pairs: { g: number; b: number; s: SheetRow; c: CrmRow }[] = [];
   for (const s of sheet) {
-    for (const c of byKey.get(`${s.kind}|${s.code}|${s.cents}`) ?? []) {
+    for (const c of byKey.get(`${s.kind}|${codeKey(s.code)}|${s.cents}`) ?? []) {
       const g = gap(s, c);
       if (g <= MATCH_WINDOW_MIN) pairs.push({ g, b: bonusDiffers(s, c) ? 1 : 0, s, c });
     }
@@ -584,12 +595,12 @@ export function reconcile(
       findings.push({ type: wrongBonus ? "bonus" : type, s, c });
     }
   };
-  claim("amount", (s, c) => s.code === c.code && s.cents !== c.cents, 60);
-  claim("code", (s, c) => s.cents === c.cents && s.code !== c.code, 10);
+  claim("amount", (s, c) => sameCode(s, c) && s.cents !== c.cents, 60);
+  claim("code", (s, c) => s.cents === c.cents && !sameCode(s, c), 10);
   // A missing row keyed in days later carries the day it was keyed, not the
   // day it happened (the CRM stamps a manual entry with "now"). Same member
   // and amount anywhere in the month is that row, not two separate problems.
-  claim("late", (s, c) => s.code === c.code && s.cents === c.cents, Infinity);
+  claim("late", (s, c) => sameCode(s, c) && s.cents === c.cents, Infinity);
 
   for (const s of sheetLeft) findings.push({ type: "sheet-only", s });
   for (const c of crmLeft) findings.push({ type: "crm-only", c });
