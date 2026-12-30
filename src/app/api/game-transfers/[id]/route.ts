@@ -12,6 +12,7 @@ import {
   resolveGameLogin,
   type CreditLeg,
 } from "@/lib/game-credits";
+import { isCreditIn, sameGame } from "@/lib/credit-in";
 import { canonicalise } from "@/lib/game-name";
 import { InsufficientKioskCreditError } from "@/lib/kiosk-credit";
 import { releaseFailedCreditIn } from "@/lib/failed-credit-in";
@@ -106,7 +107,7 @@ export async function PATCH(
             : "That transfer predates the manual flag — it can't be edited here",
         );
       }
-      if (row.from_game.toLowerCase() === row.to_game.toLowerCase()) {
+      if (isCreditIn(row)) {
         throw new AuthError(
           409,
           "That's a credit-in, not a transfer — correct it from the free credit or referral bonus it pays",
@@ -138,9 +139,6 @@ export async function PATCH(
       const oldTo = await canonicalise(row.to_game, txn);
       const newFrom = body.from_game !== undefined ? await canonicalise(body.from_game, txn) : oldFrom;
       const newTo = body.to_game !== undefined ? await canonicalise(body.to_game, txn) : oldTo;
-      if (newFrom.toLowerCase() === newTo.toLowerCase()) {
-        throw new AuthError(400, "From and to game must differ");
-      }
 
       const oldFromLogin = resolveGameLogin(oldPlayer.game_accounts, oldFrom, row.from_game_username);
       const oldToLogin = resolveGameLogin(oldPlayer.game_accounts, oldTo, row.to_game_username);
@@ -162,6 +160,31 @@ export async function PATCH(
             : oldLogin;
       const newFromLogin = loginFor(body.from_game_username, newFrom, oldFrom, oldFromLogin);
       const newToLogin = loginFor(body.to_game_username, newTo, oldTo, oldToLogin);
+      if (sameGame({ from_game: newFrom, to_game: newTo })) {
+        // Neither end may be a guess: an end whose game or member just changed
+        // fell back to the first account, which could be the wrong one of two.
+        const guessed = (explicit: string | null | undefined, game: string, oldGame: string) =>
+          !explicit?.trim() && (playerChanged || game.toLowerCase() !== oldGame.toLowerCase());
+        if (
+          guessed(body.from_game_username, newFrom, oldFrom) ||
+          guessed(body.to_game_username, newTo, oldTo)
+        ) {
+          throw new AuthError(
+            400,
+            `To move between two ${newFrom} IDs, delete this row and key it again with both IDs`,
+          );
+        }
+        if (
+          isCreditIn({
+            from_game: newFrom,
+            to_game: newTo,
+            from_game_username: newFromLogin,
+            to_game_username: newToLogin,
+          })
+        ) {
+          throw new AuthError(400, "From and To are the same game ID");
+        }
+      }
       for (const [game, login, oldGame, oldLogin] of [
         [newFrom, newFromLogin, oldFrom, oldFromLogin],
         [newTo, newToLogin, oldTo, oldToLogin],
@@ -408,7 +431,7 @@ export async function DELETE(
             : "That transfer predates the manual flag — it can't be deleted once completed",
         );
       }
-      if (row.status === "completed" && row.from_game.toLowerCase() === row.to_game.toLowerCase()) {
+      if (row.status === "completed" && isCreditIn(row)) {
         throw new AuthError(
           409,
           "That's a completed credit-in — remove it from the free credit or referral bonus it pays",

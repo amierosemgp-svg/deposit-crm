@@ -13,6 +13,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isCreditIn } from "@/lib/credit-in";
 import { applyDepositPatch, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
 import { bonusOn } from "@/lib/bonus-math";
 import { canActOnClaim } from "@/lib/claims";
@@ -1775,8 +1776,18 @@ export default function TransactionsPage() {
           // Keep a login the player really holds on the new game, and keep
           // anything typed that the record doesn't recognise at all.
           if (login && (isOf(game) || !isOf(prevGame))) continue;
-          const acct = accounts.find((a) => a.game_name.toLowerCase() === game);
-          const next = acct?.game_username ?? "";
+          let onGame = accounts.filter((a) => a.game_name.toLowerCase() === game);
+          // A transfer within one game goes to the member's other login. With
+          // more than one other, CS picks — a guess could be the wrong wallet.
+          if (tab === "transfer" && pair.gameCol === COL.transfer.to) {
+            const c = COL.transfer;
+            const from = out[c.username]?.trim().toLowerCase() ?? "";
+            if (game && game === (out[c.from]?.trim().toLowerCase() ?? "")) {
+              onGame = onGame.filter((a) => a.game_username.toLowerCase() !== from);
+              if (onGame.length > 1) onGame = [];
+            }
+          }
+          const next = onGame[0]?.game_username ?? "";
           if (next !== (out[pair.userCol] ?? "")) {
             out[pair.userCol] = next;
             touched = true;
@@ -2917,7 +2928,13 @@ export default function TransactionsPage() {
       if (!fromGame) return { ok: false, error: `Unknown game "${from.trim()}"` };
       const toGame = gameByName.get(to.trim().toLowerCase());
       if (!toGame) return { ok: false, error: `Unknown game "${to.trim()}"` };
-      if (fromGame === toGame) return { ok: false, error: "From and To are the same game" };
+      const withinGame = fromGame === toGame;
+      if (withinGame) {
+        if (!username.trim() || !toUsername.trim())
+          return { ok: false, error: `Pick both ${fromGame} IDs — From and To Username` };
+        if (username.trim().toLowerCase() === toUsername.trim().toLowerCase())
+          return { ok: false, error: "From and To are the same game ID" };
+      }
       const all = amount.trim().toLowerCase() === "all";
       const amt = all ? null : parseAmount(amount);
       if (!all && (amt === null || amt <= 0))
@@ -4435,7 +4452,7 @@ export default function TransactionsPage() {
       t.status === "failed" ||
       (t.status === "completed" &&
         t.skip_bot === true &&
-        t.from_game.toLowerCase() !== t.to_game.toLowerCase()),
+        !isCreditIn(t)),
   );
   const canDeleteTransfer = useCallback(
     (t: GameTransfer) =>
