@@ -53,6 +53,7 @@ import {
   Archive,
   ArchiveRestore,
 } from "lucide-react";
+import { linkGameAccount } from "@/lib/game-account-order";
 
 
 const EMPTY_BANK = { bank_name: "", account_number: "", account_holder: "" };
@@ -265,7 +266,7 @@ export function PlayerProfileModal({
     const res = await updatePlayer(player.player_id, {
       game_accounts:
         editingGame === null
-          ? [...list, entry]
+          ? linkGameAccount(list, entry)
           : list.map((g, i) => (i === editingGame ? entry : g)),
     });
     setSavingGame(false);

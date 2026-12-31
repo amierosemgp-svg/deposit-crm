@@ -2,6 +2,7 @@ import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { gameAccountPool, players } from "@/db/schema";
 import { recordGameAccountChanges } from "./game-account-audit";
+import { linkGameAccount } from "./game-account-order";
 
 export class PoolError extends Error {
   constructor(
@@ -95,10 +96,10 @@ export async function assignAccountFromPool(
       })
       .where(eq(gameAccountPool.pool_id, candidate.pool_id));
 
-    const nextAccounts = [
-      ...existing,
-      { game_name: gameName, game_username: candidate.game_username },
-    ];
+    const nextAccounts = linkGameAccount(existing, {
+      game_name: gameName,
+      game_username: candidate.game_username,
+    });
     await txn
       .update(players)
       .set({ game_accounts: nextAccounts })

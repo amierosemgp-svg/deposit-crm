@@ -7,6 +7,7 @@ import { BotError, botErrorResponse, jsonError } from "@/lib/bot-crud";
 import { botCommandJson, isPlayerCommand } from "@/lib/bot-commands";
 import { canonicalise } from "@/lib/game-name";
 import { logActivity } from "@/lib/activity-log";
+import { linkGameAccount } from "@/lib/game-account-order";
 
 const bodySchema = z.object({
   status: z.enum(["running", "completed", "failed"]),
@@ -145,7 +146,7 @@ export async function PATCH(
         if (!already) {
           await txn
             .update(players)
-            .set({ game_accounts: [...accounts, { game_name: game, game_username: username }] })
+            .set({ game_accounts: linkGameAccount(accounts, { game_name: game, game_username: username }) })
             .where(eq(players.player_id, player.player_id));
           await txn.insert(gameAccountAudit).values({
             player_id: player.player_id,

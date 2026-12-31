@@ -100,6 +100,13 @@ import {
 import type { RebateLiveStatus, RebatePayoutLedgerRow } from "@/lib/rebates";
 import { byInstant, inRange } from "@/lib/date-range";
 import { DateRangeControl, useDateRange } from "@/components/date-range-control";
+import {
+  dropStaleMembers,
+  fillFromLogin,
+  loginsToLookUp,
+  matchRow,
+} from "@/lib/member-by-login";
+import { currentGameAccount, linkGameAccount } from "@/lib/game-account-order";
 
 /** Ids, per sheet, of the rows a live staff penalty names. */
 type StaffErrorFlags = { deposit: Set<number>; withdrawal: Set<number>; free_credit: Set<number> };
@@ -655,6 +662,7 @@ export default function TransactionsPage() {
   const deleteExpense = useStore((s) => s.deleteExpense);
   const hydratePlayers = useStore((s) => s.hydratePlayers);
   const searchPlayers = useStore((s) => s.searchPlayers);
+  const playersByLogin = useStore((s) => s.playersByLogin);
   const deleteDeposit = useStore((s) => s.deleteDeposit);
   const deleteWithdrawal = useStore((s) => s.deleteWithdrawal);
   const deleteFreeCredit = useStore((s) => s.deleteFreeCredit);
@@ -1629,10 +1637,19 @@ export default function TransactionsPage() {
   // ---- lookups ----
 
   const playerByCode = useMemo(() => {
+    // Casinos reuse codes, and the cache holds whoever was looked at. Members
+    // of the casino on screen go in last, so theirs is the one a code means.
     const m = new Map<string, Player>();
-    for (const p of players) m.set(p.username.trim().toLowerCase(), p);
+    for (const inScope of [false, true]) {
+      for (const p of players) {
+        if (companyInScope(p.company_entity_id) === inScope) {
+          m.set(p.username.trim().toLowerCase(), p);
+        }
+      }
+    }
     return m;
-  }, [players]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [players, companyInScope, selectedCompanyId, selectedLeaderId]);
 
   /**
    * Product name → catalogue name, including the operator's own spellings.
@@ -1748,13 +1765,13 @@ export default function TransactionsPage() {
    * actually changing, so clearing an auto-filled cell doesn't re-fill it.
    */
   const enrichMemberChanges = useCallback(
-    (prev: string[][], next: string[][]): string[][] => {
+    (prev: string[][], next: string[][], known?: Map<string, Player>): string[][] => {
       const memberCol = (COL[tab] as Record<string, number | undefined>).member;
       if (memberCol === undefined) return next; // no player on this sheet
       return next.map((row, i) => {
         const member = row[memberCol]?.trim().toLowerCase() ?? "";
         const prevMember = prev[i]?.[memberCol]?.trim().toLowerCase() ?? "";
-        const pl = member ? playerByCode.get(member) : undefined;
+        const pl = member ? (known?.get(member) ?? playerByCode.get(member)) : undefined;
         if (!pl) return row;
         const out = [...row];
         /**
@@ -1873,11 +1890,10 @@ export default function TransactionsPage() {
         const fill = (idx: number, val: string | undefined | null) => {
           if (val && !out[idx]?.trim()) out[idx] = val;
         };
-        // "Last added" = the tail of the list; accounts are appended as CS
-        // links them, so the tail is the one the player is currently on.
-        const lastGame = pl.game_accounts?.length
-          ? pl.game_accounts[pl.game_accounts.length - 1]
-          : undefined;
+        // The game last linked, on its current login. Not simply the tail of
+        // the list: a game's older logins sit after the one in use.
+        const lastGame = currentGameAccount(pl.game_accounts);
+        // Bank accounts are appended as CS links them, so the tail is the latest.
         const lastBank = pl.bank_accounts?.length
           ? pl.bank_accounts[pl.bank_accounts.length - 1]
           : undefined;
@@ -1907,14 +1923,131 @@ export default function TransactionsPage() {
     [tab, playerByCode],
   );
 
-  const onDraftsChange = useCallback(
-    (next: string[][]) =>
+  /** Login (lower case) → the member it filled in, so a corrected login can take them back out. */
+  const filledByLogin = useRef(new Map<string, Player>());
+  /** Entry rows completed from a lookup → the rows before it, for the grid's undo. */
+  const [filledFrom] = useState(() => new WeakMap<string[][], string[][]>());
+
+  /**
+   * Member Code from a game login: the way in when CS has the ID off a slip
+   * but not the code. Only a blank member cell is filled, and only when one
+   * member in scope holds the login.
+   */
+  const fillMembersByLogin = useCallback(
+    async (logins: string[]) => {
+      const memberCol = (COL[tab] as Record<string, number | undefined>).member;
+      if (memberCol === undefined || !logins.length) return;
+      const pairs = LOGIN_PAIRS[tab];
+      const reply = await playersByLogin(logins, { companyId: selectedCompanyId });
+      if (!reply) {
+        toast.error("Could not look up the game ID", {
+          description: "Fill Member Code by hand, or enter the game ID again.",
+        });
+        return;
+      }
+      const found = reply.players.filter((p) => companyInScope(p.company_entity_id));
+      /** Codes that mean different people in the casinos on screen. */
+      const codeCount = new Map<string, number>();
+      for (const s of reply.sameCode) {
+        if (companyInScope(s.company_entity_id)) {
+          codeCount.set(s.code, (codeCount.get(s.code) ?? 0) + 1);
+        }
+      }
+      const codeClash = (p: Player) => (codeCount.get(p.username.trim().toLowerCase()) ?? 0) > 1;
+      const asked = new Set(logins.map((l) => l.toLowerCase()));
+      const canonical = (g: string) => gameByName.get(g.trim().toLowerCase()) ?? g;
+      const waiting = (row: string[]) =>
+        !row[memberCol]?.trim() &&
+        pairs.some((p) => asked.has(row[p.userCol]?.trim().toLowerCase() ?? ""));
+      const known = new Map(found.map((p) => [p.username.trim().toLowerCase(), p]));
+
+      // Said once per login, off the rows as they stand now.
+      const unknown = new Set<string>();
+      const shared = new Set<string>();
+      const clash = new Set<string>();
+      for (const row of draftsRef.current[tab]) {
+        if (!waiting(row)) continue;
+        const ids = pairs.map((p) => row[p.userCol]?.trim()).filter(Boolean);
+        const m = matchRow(row, pairs, found, canonical);
+        if (m.kind === "none") unknown.add(ids.join(" + "));
+        else if (m.kind === "several") {
+          shared.add(`${ids.join(" + ")}: ${m.players.map((p) => p.username).join(", ")}`);
+        } else if (codeClash(m.player)) {
+          clash.add(
+            `${ids.join(" + ")}: ${m.player.username}, ${companyNameById.get(m.player.company_entity_id) ?? ""}`,
+          );
+        } else {
+          for (const id of ids) filledByLogin.current.set(id.toLowerCase(), m.player);
+        }
+      }
+      const some = (s: Set<string>) =>
+        [...s].slice(0, 5).join("\n") + (s.size > 5 ? `\nand ${s.size - 5} more` : "");
+      if (shared.size) {
+        toast.warning("More than one member has this game ID. Pick the Member Code.", {
+          description: some(shared),
+          duration: 15_000,
+        });
+      }
+      if (clash.size) {
+        toast.warning("Two casinos use this Member Code. Choose the casino at the top first.", {
+          description: some(clash),
+          duration: 15_000,
+        });
+      }
+      if (unknown.size) {
+        toast.warning("No member has this game ID", { description: some(unknown), duration: 10_000 });
+      }
+
       setDraftsByTab((prev) => {
-        let processed = enrichMemberChanges(prev[tab], next);
+        const unsure = new Map<number, number[]>();
+        const filled = prev[tab].map((row, i) => {
+          if (!waiting(row)) return row;
+          const m = matchRow(row, pairs, found, canonical);
+          if (m.kind !== "one" || codeClash(m.player)) return row;
+          const f = fillFromLogin(row, memberCol, pairs, m.player);
+          unsure.set(i, f.unsure);
+          return f.row;
+        });
+        if (!unsure.size) return prev;
+        let processed = enrichMemberChanges(prev[tab], filled, known).map((row, i) => {
+          // On several of their games: which one is CS's to say.
+          const blank = unsure.get(i);
+          return blank?.length ? row.map((v, c) => (blank.includes(c) ? "" : v)) : row;
+        });
+        if (tab === "deposit") processed = computeDepositDerived(processed);
+        const done = padDrafts(processed, tab);
+        filledFrom.set(done, prev[tab]);
+        return { ...prev, [tab]: done };
+      });
+    },
+    [tab, playersByLogin, selectedCompanyId, companyInScope, companyNameById, gameByName,
+     enrichMemberChanges, filledFrom],
+  );
+
+  const onDraftsChange = useCallback(
+    (next: string[][]) => {
+      const memberCol = (COL[tab] as Record<string, number | undefined>).member;
+      const before = draftsRef.current[tab];
+      let rows = next;
+      let logins: string[] = [];
+      if (memberCol !== undefined && LOGIN_PAIRS[tab].length) {
+        const payout =
+          tab === "withdrawal"
+            ? [COL.withdrawal.bank, COL.withdrawal.account, COL.withdrawal.holder]
+            : [];
+        rows = dropStaleMembers(
+          before, next, memberCol, LOGIN_PAIRS[tab], payout, filledByLogin.current,
+        );
+        logins = loginsToLookUp(before, rows, memberCol, LOGIN_PAIRS[tab]);
+      }
+      setDraftsByTab((prev) => {
+        let processed = enrichMemberChanges(prev[tab], rows);
         if (tab === "deposit") processed = computeDepositDerived(processed);
         return { ...prev, [tab]: padDrafts(processed, tab) };
-      }),
-    [tab, enrichMemberChanges],
+      });
+      if (logins.length) void fillMembersByLogin(logins);
+    },
+    [tab, enrichMemberChanges, fillMembersByLogin],
   );
 
 
@@ -3760,7 +3893,7 @@ export default function TransactionsPage() {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            game_accounts: [...accounts, { game_name: game, game_username: login }],
+            game_accounts: linkGameAccount(accounts, { game_name: game, game_username: login }),
           }),
         });
         const data = (await res.json().catch(() => null)) as
@@ -5904,6 +6037,7 @@ export default function TransactionsPage() {
         rows={rows}
         drafts={drafts}
         onDraftsChange={onDraftsChange}
+        filledFrom={filledFrom}
         draftStatus={draftStatus}
         flushRef={flushEdit}
         readOnly={isViewer || tab === "rebate"}

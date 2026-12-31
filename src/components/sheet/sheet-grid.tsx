@@ -907,6 +907,7 @@ export function SheetGrid({
   rows,
   drafts,
   onDraftsChange,
+  filledFrom,
   draftStatus,
   entryColumns: entryColumnsProp,
   widthStorageKey,
@@ -934,6 +935,11 @@ export function SheetGrid({
   rows: SheetRow[];
   drafts: string[][];
   onDraftsChange: (next: string[][]) => void;
+  /**
+   * Entry rows the page completed on its own, against the rows they came
+   * from. Such a change keeps the undo history; any other from outside drops it.
+   */
+  filledFrom?: WeakMap<string[][], string[][]>;
   draftStatus: (draft: string[], index: number) => DraftStatus;
   /**
    * The NEW ENTRIES dock's own columns, when they differ from the saved list's.
@@ -1633,14 +1639,19 @@ export function SheetGrid({
     redoRef.current = [];
   }, []);
 
+  const shownDraftsRef = useRef(drafts);
   useEffect(() => {
+    const before = shownDraftsRef.current;
+    shownDraftsRef.current = drafts;
     if (ownChangeRef.current) {
       ownChangeRef.current = false;
       return;
     }
+    // Cells filled in behind the last edit belong to it: one undo takes both.
+    if (before === drafts || filledFrom?.get(drafts) === before) return;
     undoRef.current = [];
     redoRef.current = [];
-  }, [drafts]);
+  }, [drafts, filledFrom]);
 
   const changeDrafts = useCallback(
     (next: string[][]) => {

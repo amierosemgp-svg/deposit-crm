@@ -539,6 +539,19 @@ type Store = {
     q: string,
     opts?: { companyId?: number | null; limit?: number },
   ) => Promise<Player[]>;
+  /**
+   * Every member holding one of these game logins, matched exactly. Null when
+   * any part of the lookup failed: half an answer can't say a login is unique.
+   * `sameCode` is everyone in reach using those members' codes, themselves
+   * included: two casinos can give the same code to different people.
+   */
+  playersByLogin: (
+    logins: string[],
+    opts?: { companyId?: number | null },
+  ) => Promise<{
+    players: Player[];
+    sameCode: { player_id: number; code: string; company_entity_id: number }[];
+  } | null>;
   /** One page of the roster, with the total, for a list that pages. */
   listPlayers: (opts: {
     q?: string;
@@ -1348,6 +1361,26 @@ export const useStore = create<Store>((set, get) => {
       if (!res.ok || !res.data) return [];
       mergePlayers(set, get, res.data.players);
       return res.data.players;
+    },
+
+    playersByLogin: async (logins, opts) => {
+      type SameCode = { player_id: number; code: string; company_entity_id: number };
+      const found = new Map<number, Player>();
+      const sameCode = new Map<number, SameCode>();
+      for (let i = 0; i < logins.length; i += 100) {
+        const qs = new URLSearchParams();
+        for (const l of logins.slice(i, i + 100)) qs.append("login", l);
+        if (opts?.companyId != null) qs.set("company", String(opts.companyId));
+        const res = await api<{ players: Player[]; same_code?: SameCode[] }>(
+          `/api/players?${qs}`,
+        );
+        if (!res.ok || !res.data) return null;
+        for (const p of res.data.players) found.set(p.player_id, p);
+        for (const s of res.data.same_code ?? []) sameCode.set(s.player_id, s);
+      }
+      const list = [...found.values()];
+      mergePlayers(set, get, list);
+      return { players: list, sameCode: [...sameCode.values()] };
     },
 
     listPlayers: async ({ q, companyId, limit = 100, offset = 0, prefix, lastDep, uplineId, status }) => {

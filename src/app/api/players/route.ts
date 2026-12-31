@@ -61,6 +61,7 @@ const INSERT_CHUNK = 500;
  *   ids      comma-separated player ids — hydrate exactly these, no paging
  *   q        free text over member code, name, phone and game logins
  *   company  restrict to one company (must be in scope)
+ *   login    exact game login, repeatable — every member holding one, no paging
  *   prefix   member-code series, e.g. GA
  *   upline   members introduced by this player
  *   last_dep "never", "within:30", "over:90" — how long since they last paid in
@@ -141,6 +142,59 @@ export async function GET(request: Request) {
       scope.push(sql`p.status = 'archived'`);
     } else if (statusParam !== "all") {
       scope.push(sql`p.status <> 'archived'`);
+    }
+
+    /**
+     * Who holds these logins. Exact and unpaged: the sheet fills a member in
+     * only when one member holds the login, so a cut-off list would let it
+     * take a shared login for a unique one.
+     */
+    const logins = [
+      ...new Set(sp.getAll("login").map((v) => v.trim().toLowerCase()).filter(Boolean)),
+    ];
+    if (logins.length) {
+      if (logins.length > MAX_LOGINS) {
+        return jsonError(`Too many logins — ${MAX_LOGINS} at a time`);
+      }
+      const everyone = [...scope];
+      scope.push(sql`EXISTS (
+        SELECT 1 FROM jsonb_array_elements(coalesce(p.game_accounts, '[]'::jsonb)) g
+         WHERE lower(trim(g->>'game_username')) IN (${sql.join(
+           logins.map((l) => sql`${l}`),
+           sql`, `,
+         )}))`);
+      const rows = await db.execute(sql`
+        SELECT to_jsonb(p) || jsonb_build_object(
+                 'last_deposit_at',
+                 (SELECT max(d.deposit_date) FROM deposits d
+                   WHERE d.player_id = p.player_id AND d.status <> 'failed')) AS row
+          FROM players p
+         WHERE ${sql.join(scope, sql` AND `)}`);
+      const list = rows.rows.map((r) => (r as { row: { username: string } }).row);
+      // Casinos reuse member codes (Pokercity and Genting share thousands), and
+      // a sheet cell holds only the code. Say who else answers to these.
+      const codes = [...new Set(list.map((p) => p.username.trim().toLowerCase()))];
+      const sameCode = codes.length
+        ? (
+            await db.execute(sql`
+              SELECT p.player_id, lower(trim(p.username)) AS code, p.company_entity_id
+                FROM players p
+               WHERE ${sql.join(
+                 [
+                   ...everyone,
+                   sql`lower(trim(p.username)) IN (${sql.join(codes.map((c) => sql`${c}`), sql`, `)})`,
+                 ],
+                 sql` AND `,
+               )}`)
+          ).rows
+        : [];
+      return Response.json({
+        players: list,
+        total: list.length,
+        limit: list.length,
+        offset: 0,
+        same_code: sameCode,
+      });
     }
 
     /**
@@ -239,6 +293,9 @@ export async function GET(request: Request) {
 
 /** Most ids one hydrate call may ask for — a sheet page is far smaller. */
 const MAX_HYDRATE = 500;
+
+/** Most logins one lookup may name; the store splits a longer paste. */
+const MAX_LOGINS = 100;
 
 /** POST /api/players — create one player, or an array (import). */
 export async function POST(request: Request) {
