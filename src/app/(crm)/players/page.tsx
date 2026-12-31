@@ -19,6 +19,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
+import { useGameCredits } from "@/lib/use-players";
 import { usePlayerProfile } from "@/components/player-name-link";
 import { formatRM, maskPhone } from "@/lib/format";
 import type { Player } from "@/lib/types";
@@ -321,6 +322,9 @@ export default function PlayersPage() {
    * Two accounts on one game is normal here, so the game name alone does not
    * identify the wallet — the balance is shown against the login it belongs to.
    */
+  const balanceKnown = useGameCredits(
+    useMemo(() => pageRows.filter((p) => p.game_accounts?.length).map((p) => p.player_id), [pageRows]),
+  );
   const gameAccountsLabel = useCallback(
     (p: Player) => {
       const accounts = p.game_accounts ?? [];
@@ -334,11 +338,11 @@ export default function PlayersPage() {
               (c.game_username ?? "").toLowerCase() ===
                 (a.game_username ?? "").toLowerCase(),
           );
-          return `${a.game_name} ${formatRM(credit?.current_balance ?? 0)}`;
+          return `${a.game_name} ${balanceKnown(p.player_id) ? formatRM(credit?.current_balance ?? 0) : "…"}`;
         })
         .join(" · ");
     },
-    [gameCredits],
+    [gameCredits, balanceKnown],
   );
   const [listFilter, setListFilter] = useState("all");
   const [saving, setSaving] = useState(false);

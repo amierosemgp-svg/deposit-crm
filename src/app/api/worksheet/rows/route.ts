@@ -6,6 +6,7 @@ import { jsonError, leaderTransferReadFilter, visibleEntityIds } from "@/lib/api
 import {
   all,
   inBusinessDays,
+  inList,
   parseReportParams,
   scopeDeposits,
   scopeByPlayer,
@@ -26,7 +27,24 @@ import {
  * a page of rows plus the totals for the *whole* range, so the figures above the
  * sheet describe the period rather than the page. `totals=0` skips them — the
  * later pages of one range need them only once.
+ *
+ * What narrows the rows but never the totals:
+ *   before=<date>|<id>  only rows older than this one, in sheet order. A cursor
+ *                       rather than an offset, so rows arriving at the top while
+ *                       someone scrolls neither repeat a row nor skip one.
+ *   ids=1,2             exactly these — what the sheet re-reads after an edit.
+ *   after_id=9          rows made since — what it reads after a save.
+ * And `companies=1,2` narrows both, for a leader picked with no one casino.
  */
+
+/** `ids=1,2,3` as numbers; null when the parameter is absent. */
+const idList = (raw: string | null): number[] | null =>
+  raw === null
+    ? null
+    : raw
+        .split(",")
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0);
 
 /**
  * A row as the client's types expect it.
@@ -68,6 +86,20 @@ export async function GET(request: Request) {
     const limit = Math.min(Number(sp.get("limit") ?? 2000) || 2000, 5000);
     const offset = Math.max(Number(sp.get("offset") ?? 0) || 0, 0);
     const wantTotals = sp.get("totals") !== "0";
+    const ids = idList(sp.get("ids"));
+    if (ids && ids.length > 1000) return jsonError("Too many ids — 1000 at a time");
+    const companies = idList(sp.get("companies"));
+    const afterId = Number(sp.get("after_id") ?? "") || 0;
+    const before = sp.get("before")?.match(/^([\dT:.+Z -]{10,40})\|(\d+)$/) ?? null;
+    if (sp.has("before") && (!before || Number.isNaN(Date.parse(before[1])))) {
+      return jsonError("Bad 'before'");
+    }
+    /** The rows asked for, out of the range the totals describe. */
+    const only = (date: SQL, id: SQL): SQL[] => [
+      ...(before ? [sql`(${date}, ${id}) < (${before[1]}::timestamptz, ${Number(before[2])}::int)`] : []),
+      ...(ids ? [ids.length ? inList(id, ids) : sql`false`] : []),
+      ...(afterId ? [sql`${id} > ${afterId}`] : []),
+    ];
 
     /**
      * A CS agent sees their look-back window, whatever range they ask for.
@@ -105,6 +137,14 @@ export async function GET(request: Request) {
       const w = [...scopeDeposits(user)];
       w.push(...inBusinessDays(sql`d.deposit_date`, p.from, p.to));
       if (p.companyId !== null) w.push(sql`d.company_entity_id = ${p.companyId}`);
+      else if (companies) {
+        // A deposit nobody has matched yet belongs to every leader's sheet.
+        w.push(
+          companies.length
+            ? sql`(${inList(sql`d.company_entity_id`, companies)} OR d.company_entity_id IS NULL)`
+            : sql`d.company_entity_id IS NULL`,
+        );
+      }
       const view = await csView(sql`d.company_entity_id`, sql`d.created_at`);
       if (view) w.push(view);
 
@@ -117,16 +157,17 @@ export async function GET(request: Request) {
           "total_amount",
         ])}
           FROM deposits d
-          LEFT JOIN players pl ON pl.player_id = d.player_id
-         WHERE ${all(w)}
+         WHERE ${all([...w, ...only(sql`d.deposit_date`, sql`d.deposit_id`)])}
          ORDER BY d.deposit_date DESC, d.deposit_id DESC
          LIMIT ${limit} OFFSET ${offset}`);
 
       const [totals] = wantTotals
         ? ((await db.execute(sql`
             SELECT count(*)::int AS rows,
-                   coalesce(sum(d.deposit_amount), 0)::float8 AS amount,
-                   coalesce(sum(d.bonus_amount), 0)::float8   AS bonus
+                   count(*) FILTER (WHERE d.status = 'failed')::int AS excluded,
+                   coalesce(sum(d.deposit_amount) FILTER (WHERE d.status <> 'failed'), 0)::float8 AS amount,
+                   coalesce(sum(d.bonus_amount) FILTER (WHERE d.status <> 'failed'), 0)::float8   AS bonus,
+                   coalesce(sum(d.total_amount) FILTER (WHERE d.status <> 'failed'), 0)::float8   AS total
               FROM deposits d
              WHERE ${all(w)}`)).rows as unknown as Record<string, number>[])
         : [undefined];
@@ -143,6 +184,9 @@ export async function GET(request: Request) {
       const w = [...scopeByPlayer(user)];
       w.push(...inBusinessDays(sql`wd.created_at`, p.from, p.to));
       if (p.companyId !== null) w.push(sql`pl.company_entity_id = ${p.companyId}`);
+      else if (companies) {
+        w.push(companies.length ? inList(sql`pl.company_entity_id`, companies) : sql`false`);
+      }
       const view = await csView(sql`pl.company_entity_id`, sql`wd.created_at`);
       if (view) w.push(view);
 
@@ -150,14 +194,20 @@ export async function GET(request: Request) {
         SELECT ${asRow("wd", ["requested_amount", "credit_pulled_amount"])}
           FROM withdrawals wd
           JOIN players pl ON pl.player_id = wd.player_id
-         WHERE ${all(w)}
+         WHERE ${all([...w, ...only(sql`wd.created_at`, sql`wd.withdrawal_id`)])}
          ORDER BY wd.created_at DESC, wd.withdrawal_id DESC
          LIMIT ${limit} OFFSET ${offset}`);
 
       const [totals] = wantTotals
         ? ((await db.execute(sql`
             SELECT count(*)::int AS rows,
-                   coalesce(sum(wd.credit_pulled_amount), 0)::float8 AS amount
+                   count(*) FILTER (WHERE wd.status = 'failed')::int AS excluded,
+                   -- The figure the row shows: what was pulled once it has
+                   -- been, what was asked for until then.
+                   coalesce(sum(CASE WHEN wd.status IN ('paid', 'credits_pulled')
+                                     THEN coalesce(nullif(wd.credit_pulled_amount, 0), wd.requested_amount)
+                                     ELSE wd.requested_amount END)
+                            FILTER (WHERE wd.status <> 'failed'), 0)::float8 AS amount
               FROM withdrawals wd
               JOIN players pl ON pl.player_id = wd.player_id
              WHERE ${all(w)}`)).rows as unknown as Record<string, number>[])
@@ -188,7 +238,7 @@ export async function GET(request: Request) {
           ? sql`${col} IN (${sql.join(company.map((id) => sql`${id}`), sql`, `)})`
           : sql`false`;
 
-    const spec: Record<string, { from: SQL; scope: SQL; date: SQL; company: SQL; numerics: string[]; alias: string }> = {
+    const spec: Record<string, { from: SQL; scope: SQL; date: SQL; company: SQL; numerics: string[]; alias: string; id: SQL }> = {
       transfer: {
         from: sql`game_transfers t JOIN players pl ON pl.player_id = t.player_id`,
         scope: inCompanies(sql`pl.company_entity_id`),
@@ -196,10 +246,12 @@ export async function GET(request: Request) {
         company: sql`pl.company_entity_id`,
         numerics: ["transfer_amount", "from_game_balance_before"],
         alias: "t",
+        id: sql`t.transfer_id`,
       },
       freecredit: {
         from: sql`transactions t`,
         scope: sql`t.type = 'game_topup' AND t.details->>'action' = 'free_credit' AND ${inCompanies(sql`t.entity_id`)}`,
+        id: sql`t.transaction_id`,
         date: sql`t.created_at`,
         company: sql`t.entity_id`,
         numerics: ["amount"],
@@ -209,6 +261,7 @@ export async function GET(request: Request) {
         from: sql`bank_cash_outs t`,
         scope: inCompanies(sql`t.entity_id`),
         date: sql`t.occurred_at`,
+        id: sql`t.cash_out_id`,
         company: sql`t.entity_id`,
         numerics: ["amount"],
         alias: "t",
@@ -220,6 +273,7 @@ export async function GET(request: Request) {
         scope: settlementScope,
         date: sql`t.created_at`,
         company: sql`t.from_company_entity_id`,
+        id: sql`t.transfer_id`,
         numerics: ["amount"],
         alias: "t",
       },
@@ -227,6 +281,7 @@ export async function GET(request: Request) {
         from: sql`expenses t`,
         scope: inCompanies(sql`t.company_entity_id`),
         date: sql`t.expense_date`,
+        id: sql`t.expense_id`,
         company: sql`t.company_entity_id`,
         numerics: ["amount"],
         alias: "t",
@@ -259,8 +314,8 @@ export async function GET(request: Request) {
     const other = await db.execute(sql`
       SELECT ${shape}
         FROM ${cfg.from}
-       WHERE ${all(where)}
-       ORDER BY ${cfg.date} DESC
+       WHERE ${all([...where, ...only(cfg.date, cfg.id)])}
+       ORDER BY ${cfg.date} DESC, ${cfg.id} DESC
        LIMIT ${limit} OFFSET ${offset}`);
     const [otherTotals] = wantTotals
       ? ((await db.execute(sql`

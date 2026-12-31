@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "@/lib/store";
-import { useHydratePlayers } from "@/lib/use-players";
+import { useGameCredits, useHydratePlayers } from "@/lib/use-players";
 import type { Player } from "@/lib/types";
 import {
   formatRM,
@@ -203,6 +203,9 @@ export default function GameTransferPage() {
   }
 
   const player = playerId ? playerById(playerId) : undefined;
+  const balanceKnown = useGameCredits(useMemo(() => [playerId], [playerId]))(
+    player?.player_id,
+  );
   const fromBal = player ? getBalance(player.player_id, fromGame) : 0;
   // Derived, not stamped into the field — switching the source game or a
   // refreshed balance keeps "transfer all" meaning the whole current balance.
@@ -338,7 +341,7 @@ export default function GameTransferPage() {
                 </Select>
                 {player && (
                   <p className="text-[11px] text-muted-foreground">
-                    Current balance: <span className="font-medium">{formatRM(fromBal)}</span>
+                    Current balance: <span className="font-medium">{balanceKnown ? formatRM(fromBal) : "…"}</span>
                   </p>
                 )}
               </div>
@@ -393,7 +396,7 @@ export default function GameTransferPage() {
                       min={0}
                       max={fromBal}
                     />
-                    {player && amt > fromBal && (
+                    {player && balanceKnown && amt > fromBal && (
                       <p className="text-[11px] text-red-600 dark:text-red-400">Exceeds current balance</p>
                     )}
                   </>

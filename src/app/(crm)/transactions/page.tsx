@@ -17,6 +17,11 @@ import { flushSync } from "react-dom";
 import { applyDepositPatch, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
 import { bonusOn } from "@/lib/bonus-math";
 import { restoreDrafts } from "@/lib/sheet-rows";
+import {
+  FULL_EVERY_BEATS,
+  MAX_SEARCH_ROWS,
+  useSheetRows,
+} from "@/lib/use-sheet-rows";
 import { canActOnClaim } from "@/lib/claims";
 import { formatClock, formatRelative, formatRM } from "@/lib/format";
 import { byBankOrder } from "@/lib/bank-order";
@@ -397,38 +402,9 @@ function transferTone(s: GameTransfer["status"]): SheetRow["tone"] {
   return "default";
 }
 
-/** Stamp on a range row edited in place — see patchRangeRow. */
-const EDITED_AT = "__edited_at";
 function rowKey(r: unknown): unknown {
   const o = r as Record<string, unknown>;
   return o.deposit_id ?? o.withdrawal_id ?? r;
-}
-
-/** Range rows per request, and the most one range will hold. */
-const PAGE_ROWS = 2000;
-const MAX_RANGE_ROWS = 20_000;
-/** The newest rows the 10s heartbeat re-reads. */
-const HEAD_ROWS = 300;
-/** Every 30th beat (5 minutes) re-reads the whole range instead. */
-const FULL_EVERY_BEATS = 30;
-
-/** A range row's id, whichever sheet it is from. */
-function sheetRowKey(r: unknown): unknown {
-  const o = r as Record<string, unknown>;
-  return (
-    o.deposit_id ?? o.withdrawal_id ?? o.transfer_id ?? o.transaction_id ?? o.cash_out_id ?? o.expense_id ?? r
-  );
-}
-
-/** The column each sheet is ordered by, newest first (see /api/worksheet/rows). */
-const SHEET_ORDER_COLUMN: Partial<Record<TabKey, string>> = {
-  deposit: "deposit_date",
-  leaderwithdrawal: "occurred_at",
-  expense: "expense_date",
-};
-function sheetRowAt(which: TabKey, r: unknown): number {
-  const v = (r as Record<string, unknown>)[SHEET_ORDER_COLUMN[which] ?? "created_at"];
-  return typeof v === "string" ? Date.parse(v) : 0;
 }
 
 function gameUsername(p: Player | undefined, game: string | null | undefined): string {
@@ -818,156 +794,24 @@ export default function TransactionsPage() {
    * Falls back to the store's slice until the first response lands, so the
    * sheet is never empty while it loads.
    */
-  const [rangeRows, setRangeRows] = useState<
-    Partial<
-      Record<
-        TabKey,
-        {
-          rows: unknown[];
-          totals: { rows: number; amount: number };
-          /** Which range and company these rows are for. */
-          range?: string;
-          /** False while the later pages of a range are still coming. */
-          complete?: boolean;
-        }
-      >
-    >
-  >({});
-  /**
-   * An in-place edit on a range row. The row is stamped with when, so a range
-   * fetch that set off before the edit doesn't land the old row back over it —
-   * the next poll brings the saved state.
-   */
-  const patchRangeRow = useCallback(
-    <T,>(which: TabKey, match: (row: T) => boolean, fn: (row: T) => T) => {
-      const at = Date.now();
-      setRangeRows((prev) => {
-        const sheet = prev[which];
-        if (!sheet) return prev;
-        return {
-          ...prev,
-          [which]: {
-            ...sheet,
-            rows: sheet.rows.map((r) => (match(r as T) ? { ...fn(r as T), [EDITED_AT]: at } : r)),
-          },
-        };
-      });
-    },
-    [],
-  );
-  const loadRangeRows = useCallback(
-    /** Resolves false when a full load could not fetch its range. */
-    async (which: TabKey, mode: "full" | "head" = "full", signal?: AbortSignal): Promise<boolean> => {
-      const startedAt = Date.now();
-      // Which range these rows are for. A load for a range no longer on
-      // screen is aborted by the effect that started it.
-      const rangeKey = `${range.from}|${range.to}|${selectedCompanyId}`;
-      const query = (limit: number, offset: number, totals: boolean) => {
-        const qs = new URLSearchParams({ sheet: which, limit: String(limit), offset: String(offset) });
-        if (!totals) qs.set("totals", "0");
-        if (range.from) qs.set("from", range.from);
-        if (range.to) qs.set("to", range.to);
-        if (selectedCompanyId != null) qs.set("company", String(selectedCompanyId));
-        return `/api/worksheet/rows?${qs}`;
-      };
-      type Page = { rows?: unknown[]; totals?: { rows: number; amount: number } };
-      const get = async (url: string): Promise<Page | null> => {
-        const res = await fetch(url, { signal });
-        return res.ok ? ((await res.json()) as Page) : null;
-      };
-      // Keep any row edited here while this fetch was in flight.
-      const keepEdits = (prevRows: unknown[], rows: unknown[]) => {
-        const edited = new Map<unknown, unknown>();
-        for (const r of prevRows) {
-          const at = (r as Record<string, unknown>)[EDITED_AT];
-          if (typeof at === "number" && at >= startedAt) edited.set(sheetRowKey(r), r);
-        }
-        return edited.size ? rows.map((r) => edited.get(sheetRowKey(r)) ?? r) : rows;
-      };
-
-      try {
-        /**
-         * The heartbeat: only the newest rows, laid over what is on screen.
-         *
-         * It used to re-read the whole range every ten seconds — a month here
-         * is 16,000 deposits, 16 MB, eight requests one after another. What a
-         * colleague just keyed or touched is at the top; anything older is
-         * picked up by the next full load (a save, a delete, the range moving,
-         * or every few minutes).
-         */
-        if (mode === "head") {
-          const data = await get(query(HEAD_ROWS, 0, true));
-          if (!data) return true;
-          const head = data.rows ?? [];
-          setRangeRows((prev) => {
-            const sheet = prev[which];
-            if (!sheet || sheet.range !== rangeKey) return prev;
-            let rows = head;
-            if (head.length >= HEAD_ROWS) {
-              // Below the oldest row the head reached, the rows on screen stand.
-              const floor = sheetRowAt(which, head[head.length - 1]);
-              const inHead = new Set(head.map(sheetRowKey));
-              rows = head.concat(
-                sheet.rows.filter((r) => !inHead.has(sheetRowKey(r)) && sheetRowAt(which, r) <= floor),
-              );
-            }
-            return {
-              ...prev,
-              [which]: { ...sheet, rows: keepEdits(sheet.rows, rows), totals: data.totals ?? sheet.totals },
-            };
-          });
-          return true;
-        }
-
-        /**
-         * The whole range: the first page drawn as soon as it lands, the rest
-         * fetched side by side and drawn once. One request returns at most
-         * PAGE rows; the ceiling stops a year-wide filter from pulling
-         * everything ever recorded.
-         */
-        const first = await get(query(PAGE_ROWS, 0, true));
-        if (!first) return false;
-        const totals = first.totals ?? { rows: first.rows?.length ?? 0, amount: 0 };
-        const land = (rows: unknown[], partial: boolean) =>
-          setRangeRows((prev) => {
-            // A reload of the range already on screen draws once, at the end:
-            // the first page alone would shrink the sheet under the reader.
-            if (partial && prev[which]?.range === rangeKey) return prev;
-            return {
-              ...prev,
-              [which]: {
-                rows: keepEdits(prev[which]?.rows ?? [], rows),
-                totals,
-                range: rangeKey,
-                complete: !partial,
-              },
-            };
-          });
-        const firstRows = first.rows ?? [];
-        const complete = firstRows.length < PAGE_ROWS;
-        land(firstRows, !complete);
-        if (complete) return true;
-
-        const pages = Math.ceil(Math.min(totals.rows, MAX_RANGE_ROWS) / PAGE_ROWS);
-        const offsets = Array.from({ length: pages - 1 }, (_, i) => (i + 1) * PAGE_ROWS);
-        const rest: unknown[][] = [];
-        const worker = async () => {
-          for (let o = offsets.shift(); o !== undefined; o = offsets.shift()) {
-            const page = await get(query(PAGE_ROWS, o, false));
-            if (!page) throw new Error("page failed");
-            rest[o / PAGE_ROWS - 1] = page.rows ?? [];
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(4, offsets.length) }, worker));
-        land(firstRows.concat(...rest), false);
-        return true;
-      } catch {
-        // Keep whatever is on screen; the next refresh or poll retries.
-        return signal?.aborted ?? false;
-      }
-    },
-    [range.from, range.to, selectedCompanyId],
-  );
+  /** A picked leader's casinos, for the server to narrow by; null when none is. */
+  const leaderCasinoIds =
+    selectedCompanyId === null && selectedLeaderId !== null
+      ? companies
+          .filter((c) => c.leader_entity_id === selectedLeaderId)
+          .map((c) => c.company_id)
+          .join(",")
+      : null;
+  const {
+    rangeKey,
+    rangeRows,
+    patchRangeRow,
+    loadRangeRows,
+    reloadRows,
+    loadOlderRows,
+    olderFor,
+    newestRowId,
+  } = useSheetRows<TabKey>(range, selectedCompanyId, leaderCasinoIds);
   /**
    * Pull in the members on the rows we just drew.
    *
@@ -1012,7 +856,7 @@ export default function TransactionsPage() {
     full();
     // The store polls /api/state every 10s; these rows no longer come from it,
     // so they need their own heartbeat or a colleague's entry never shows up.
-    // The newest rows every beat, the whole range every few minutes.
+    // The newest rows every beat, everything loaded every few minutes.
     let beat = 0;
     const timer = setInterval(() => {
       beat++;
@@ -1027,16 +871,12 @@ export default function TransactionsPage() {
 
   /**
    * Whether the sheet on screen is still waiting for its rows — a new casino
-   * or period picked, or the rest of a long range still coming. Claims are in
+   * or period picked. Claims are in
    * RANGE_SHEETS but not served by /api/worksheet/rows, so they never wait.
    */
   const shownRange = rangeRows[tab];
   const rowsLoading =
-    RANGE_SHEETS.includes(tab) &&
-    tab !== "claim" &&
-    shownRange?.range !== `${range.from}|${range.to}|${selectedCompanyId}`;
-  const rowsLoadingMore = !rowsLoading && shownRange?.complete === false;
-
+    RANGE_SHEETS.includes(tab) && tab !== "claim" && shownRange?.range !== rangeKey;
   /**
    * What each sheet draws: the range fetch once it lands, the store's slice
    * until then, so the sheet is never blank while it loads.
@@ -1074,6 +914,28 @@ export default function TransactionsPage() {
   const [rebateWindowFilter, setRebateWindowFilter] = useState<string>("all");
   const [generatingRebate, setGeneratingRebate] = useState(false);
   const [search, setSearch] = useState("");
+  /**
+   * Older rows of this range that haven't been fetched, and whether the reader
+   * is filtering — a search or a status pill reads the cells as drawn (names,
+   * account labels), so it needs every row here before its answer is complete.
+   */
+  const olderCount =
+    rowsLoading || !shownRange || shownRange.cursor === null
+      ? 0
+      : Math.max(1, shownRange.totals.rows - shownRange.rows.length);
+  const narrowed = search.trim() !== "" || statusFilters.size > 0;
+  const searchCapped =
+    narrowed && olderCount > 0 && (shownRange?.rows.length ?? 0) >= MAX_SEARCH_ROWS;
+  const loadingOlder = olderFor === `${tab}|${rangeKey}`;
+  const rowsLoadingMore = !searchCapped && (loadingOlder || (narrowed && olderCount > 0));
+  useEffect(() => {
+    if (!narrowed || !olderCount || searchCapped || loadingOlder) return;
+    // A moment's wait: a search typed and cleared shouldn't fetch a month.
+    const t = setTimeout(() => void loadOlderRows(tab, true), 300);
+    return () => clearTimeout(t);
+  }, [narrowed, olderCount, searchCapped, loadingOlder, loadOlderRows, tab]);
+  const onLoadOlder = useCallback(() => void loadOlderRows(tab, false), [loadOlderRows, tab]);
+  const onLoadAll = useCallback(() => loadOlderRows(tab, true), [loadOlderRows, tab]);
   const [saving, setSaving] = useState(false);
   /**
    * The save lock itself. `saving` only takes effect on the next render, so
@@ -1133,7 +995,7 @@ export default function TransactionsPage() {
     setPenaltyPrefill(null);
     setStatusFilters(new Set());
     setSelectedIds([]);
-  }, []);
+  }, [setTab, setStaffTab, setPenaltyPrefill]);
 
   // ---- columns (sheet order, workbook labels) ----
 
@@ -2483,8 +2345,18 @@ export default function TransactionsPage() {
    * skipped rebate, so they are counted apart rather than added in. A settled
    * claim is still money, so claims keep their muted rows.
    */
+  const wholeRange = olderCount > 0 && !narrowed ? shownRange?.totals : undefined;
+  const rowCount = wholeRange?.rows ?? rows.length;
   const rowSums = useMemo(() => {
     const keys: string[] = tab === "deposit" ? ["amount", "bonus", "total"] : ["amount"];
+    const label = (k: string) => (k === "amount" ? "Amount" : k === "bonus" ? "Bonus" : "Total");
+    // Not every row is here: the server's sums, counted the same way.
+    if (wholeRange) {
+      return {
+        parts: keys.map((k) => ({ label: label(k), value: wholeRange[k as "amount" | "bonus" | "total"] ?? 0 })),
+        left: wholeRange.excluded ?? 0,
+      };
+    }
     const col = COL[tab] as Record<string, number | undefined>;
     const sums = keys.map(() => 0);
     let left = 0;
@@ -2500,10 +2372,10 @@ export default function TransactionsPage() {
       });
     }
     return {
-      parts: keys.map((k, i) => ({ label: k === "amount" ? "Amount" : k === "bonus" ? "Bonus" : "Total", value: sums[i] })),
+      parts: keys.map((k, i) => ({ label: label(k), value: sums[i] })),
       left,
     };
-  }, [rows, tab]);
+  }, [rows, tab, wholeRange]);
 
   // ---- bonus-plan typeahead for the deposit Bonus % cell ----
 
@@ -3613,10 +3485,10 @@ export default function TransactionsPage() {
         toast.error(data?.error ?? "Could not save the change");
         return;
       }
-      void loadRangeRows(tab);
+      void reloadRows(tab, { ids: [id] });
       void refresh();
     },
-    [tab, rows, REPARSE_EDIT, parseByTab, parseLeaderWithdrawalDraft, loadRangeRows, refresh],
+    [tab, rows, REPARSE_EDIT, parseByTab, parseLeaderWithdrawalDraft, reloadRows, refresh],
   );
   const parseDraft = parseByTab[tab];
 
@@ -4113,7 +3985,7 @@ export default function TransactionsPage() {
             withdrawals: st.withdrawals.map((x) => (x.withdrawal_id === id ? { ...x, ...saved } : x)),
           }));
         } else {
-          void loadRangeRows("withdrawal");
+          void reloadRows("withdrawal", { ids: [w.withdrawal_id] });
         }
         return;
       }
@@ -4136,7 +4008,7 @@ export default function TransactionsPage() {
           const saved = res.deposit;
           patchRangeRow<Deposit>("deposit", match, (r) => ({ ...r, ...saved }));
         } else if (!res.ok) {
-          void loadRangeRows("deposit");
+          void reloadRows("deposit", { ids: [depositId] });
         }
         return res;
       };
@@ -4181,7 +4053,7 @@ export default function TransactionsPage() {
           | null;
         if (!res.ok) toast.error(data?.error ?? "Could not change the deposit");
         else if (data?.warning) toast.warning(data.warning, { duration: 10_000 });
-        void loadRangeRows("deposit");
+        void reloadRows("deposit", { ids: [dep.deposit_id] });
         return;
       }
       if (colIndex === COL.deposit.member) {
@@ -4273,7 +4145,7 @@ export default function TransactionsPage() {
       updateDeposit,
       accountByLabel,
       patchRangeRow,
-      loadRangeRows,
+      reloadRows,
     ],
   );
   useEffect(() => {
@@ -4340,7 +4212,7 @@ export default function TransactionsPage() {
     setPenaltyPrefill({ ...staffErrorSource, nonce: Date.now() });
     setStaffTab("penalty");
     setSelectedIds([]);
-  }, [staffErrorSource]);
+  }, [staffErrorSource, setPenaltyPrefill, setStaffTab]);
 
   const selectedClaims = useMemo(
     () =>
@@ -4490,14 +4362,14 @@ export default function TransactionsPage() {
        * sat on screen for up to ten seconds after the toast said it was gone,
        * which reads as the action having failed.
        */
-      await loadRangeRows(tab);
+      await reloadRows(tab, { ids });
       if (errors.length) {
         toast.error(`${label}: ${ok} done, ${errors.length} failed — ${errors[0]}`);
       } else {
         toast.success(`${label}: ${ok} done`);
       }
     },
-    [acting, loadRangeRows, tab],
+    [acting, reloadRows, tab],
   );
 
   const assignKind =
@@ -5113,6 +4985,8 @@ export default function TransactionsPage() {
       ...prev,
       [tab]: padDrafts(prev[tab].map((d, i) => (sent.has(i) ? blankRow(tab) : d)), tab),
     }));
+    // Whatever this save makes comes after every row already here.
+    const newestId = newestRowId(tab);
     const path = COMMIT_PATH[tab];
     const succeeded = new Set<number>();
     const failures = new Map<string, string>(commitErrors);
@@ -5141,7 +5015,7 @@ export default function TransactionsPage() {
     }
     setCommitErrors(failures);
     setSaving(false);
-    await Promise.all([refresh(), loadLedgers(), loadRangeRows(tab)]);
+    await Promise.all([refresh(), loadLedgers(), reloadRows(tab, { after: newestId })]);
     const failed = jobs.length - succeeded.size;
     const noun = {
       deposit: "deposit",
@@ -5181,7 +5055,7 @@ export default function TransactionsPage() {
       savingRef.current = false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [saving, isViewer, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, loadRangeRows, playerByCode, searchPlayers, selectedCompanyId]);
+  }, [saving, isViewer, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, reloadRows, newestRowId, playerByCode, searchPlayers, selectedCompanyId]);
 
   // Cmd/Ctrl+S saves the ready entry rows from anywhere on the page — and
   // preventDefault stops the browser's own "save this page" dialog.
@@ -5790,13 +5664,19 @@ export default function TransactionsPage() {
             </span>
           ) : (
             <>
-              {rows.length} row{rows.length === 1 ? "" : "s"}
+              {rowCount.toLocaleString()} row{rowCount === 1 ? "" : "s"}
               {rowsLoadingMore && (
                 <Loader2 className="ml-1 inline h-3 w-3 animate-spin" aria-label="Loading more" />
               )}
             </>
           )}
         </span>
+        {searchCapped && (
+          <span className="text-xs text-amber-700 dark:text-amber-400">
+            Only the newest {MAX_SEARCH_ROWS.toLocaleString()} of{" "}
+            {shownRange?.totals.rows.toLocaleString()} rows were searched — pick a shorter period
+          </span>
+        )}
         {!rowsLoading && rows.length > 0 && (
           <span
             className="rounded-full border border-border bg-muted/40 px-2.5 py-0.5 text-[11px] tabular-nums text-foreground"
@@ -5805,7 +5685,7 @@ export default function TransactionsPage() {
               (rowSums.left
                 ? `\n${rowSums.left} failed / reversed / skipped row${rowSums.left === 1 ? " is" : "s are"} left out.`
                 : "") +
-              (rowsLoadingMore ? "\nStill loading — the sum grows as the rest arrives." : "")
+              (rowsLoadingMore && narrowed ? "\nStill loading — the sum grows as the rest arrives." : "")
             }
           >
             {rowSums.parts.map((p, i) => (
@@ -6055,7 +5935,11 @@ export default function TransactionsPage() {
         // rows once the committed rows are actually there.
         focusKey={`${tab}:${hydrated}`}
         loading={rowsLoading}
-        loadingMore={rowsLoadingMore}
+        loadingMore={rowsLoadingMore && narrowed}
+        // Not while filtering: the rows left out are already on their way.
+        olderCount={narrowed ? 0 : olderCount}
+        onLoadOlder={onLoadOlder}
+        onLoadAll={onLoadAll}
       />
       </>
       )}

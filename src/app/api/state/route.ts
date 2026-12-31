@@ -14,7 +14,6 @@ import {
   entities,
   claims,
   expenses,
-  gameCredits,
   gameTransfers,
   players,
   providerBoAccounts,
@@ -330,7 +329,6 @@ export async function GET() {
     const [
       scopedDeposits,
       scopedWithdrawals,
-      scopedCredits,
       scopedGameTransfers,
       scopedBankTransfers,
       scopedBoAccounts,
@@ -372,9 +370,6 @@ export async function GET() {
             )
             .orderBy(desc(withdrawals.created_at))
             .limit(500)
-        : Promise.resolve([]),
-      canSeePlayers
-        ? db.select().from(gameCredits).where(inPlayerScope(gameCredits.player_id))
         : Promise.resolve([]),
       canSeePlayers
         ? db
@@ -637,7 +632,7 @@ export async function GET() {
       playerCounts,
       deposits: scopedDeposits,
       withdrawals: scopedWithdrawals,
-      gameCredits: scopedCredits,
+      // No game balances: the screens that show them ask GET /api/game-credits.
       gameTransfers: scopedGameTransfers,
       bankAccounts: scopedAccounts,
       transferAccounts,

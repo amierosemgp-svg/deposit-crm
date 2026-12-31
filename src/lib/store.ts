@@ -122,7 +122,6 @@ type StateResponse = {
   playerCounts: { company_entity_id: number; members: number }[];
   deposits: Deposit[];
   withdrawals: Withdrawal[];
-  gameCredits: GameCredit[];
   gameTransfers: GameTransfer[];
   bankAccounts: BankAccount[];
   /**
@@ -186,7 +185,10 @@ type Store = {
   playerCounts: { company_entity_id: number; members: number }[];
   deposits: Deposit[];
   withdrawals: Withdrawal[];
+  /** Balances of the players some screen asked for — see loadGameCredits. */
   gameCredits: GameCredit[];
+  /** Whose balances have arrived; a player missing here is unknown, not zero. */
+  gameCreditPlayers: Set<number>;
   gameTransfers: GameTransfer[];
   bankAccounts: BankAccount[];
   /**
@@ -531,6 +533,8 @@ type Store = {
    * on every render — ids already held cost nothing.
    */
   hydratePlayers: (ids: (number | null | undefined)[]) => Promise<void>;
+  /** Read (or re-read) these players' game balances. Use useGameCredits. */
+  loadGameCredits: (ids: number[]) => Promise<void>;
   /**
    * Search the roster on the server. Results are merged into the cache, so a
    * member picked from a search is then available to every lookup.
@@ -728,6 +732,7 @@ export const useStore = create<Store>((set, get) => {
     deposits: [],
     withdrawals: [],
     gameCredits: [],
+    gameCreditPlayers: new Set(),
     gameTransfers: [],
     bankAccounts: [],
     transferAccounts: [],
@@ -1328,6 +1333,26 @@ export const useStore = create<Store>((set, get) => {
         }),
       }),
     deleteClaim: (claimId) => mutate(`/api/claims/${claimId}`, { method: "DELETE" }),
+    loadGameCredits: async (ids) => {
+      const chunks: number[][] = [];
+      for (let i = 0; i < ids.length; i += 500) chunks.push(ids.slice(i, i + 500));
+      await Promise.all(
+        chunks.map(async (chunk) => {
+          const res = await api<{ game_credits: GameCredit[] }>(
+            `/api/game-credits?players=${chunk.join(",")}`,
+          );
+          // A failed read keeps what was there; the next poll asks again.
+          if (!res.ok || !res.data) return;
+          const fresh = res.data.game_credits;
+          const asked = new Set(chunk);
+          set((s) => ({
+            gameCredits: s.gameCredits.filter((c) => !asked.has(c.player_id)).concat(fresh),
+            gameCreditPlayers: new Set([...s.gameCreditPlayers, ...chunk]),
+          }));
+        }),
+      );
+    },
+
     hydratePlayers: async (ids) => {
       const want = [...new Set(ids.filter((id): id is number => typeof id === "number" && id > 0))];
       if (!want.length) return;
