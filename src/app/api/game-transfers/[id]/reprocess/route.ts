@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { gameCredits, gameTransfers, players, transactions } from "@/db/schema";
+import { isCreditIn } from "@/lib/credit-in";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
 import { jsonError } from "@/lib/api-helpers";
 import { creditWhere, resolveGameLogin, transferWinNote } from "@/lib/game-credits";
@@ -46,7 +47,7 @@ export async function POST(
       // A failed credit-in has already handed its bonus back to unpaid (or its
       // free credit to failed). Re-queuing it would credit the member with
       // nothing in the CRM saying so — pay it again from where it came from.
-      if (t.from_game.toLowerCase() === t.to_game.toLowerCase()) {
+      if (isCreditIn(t)) {
         throw new AuthError(
           409,
           "That's a failed recommend bonus or free credit — pay the bonus again from Recommend Bonus, or key the free credit again",

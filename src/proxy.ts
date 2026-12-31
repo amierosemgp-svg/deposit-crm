@@ -12,6 +12,8 @@ const PUBLIC_API = [
   // Telegram calls this one; it authenticates on the webhook secret header.
   "/api/telegram/webhook",
   "/api/bot/",
+  // Read-only support API: authenticates on its own kind of API key.
+  "/api/support/",
   "/api/cron/",
 ];
 // Public, no-login pages (e.g. the agent API reference for the integration team)

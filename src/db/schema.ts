@@ -2057,6 +2057,12 @@ export const apiKeys = pgTable("api_keys", {
   company_entity_id: integer("company_entity_id").references(
     () => entities.entity_id,
   ),
+  // What the key may call: "bot" = the agent API, which writes;
+  // "support_read" = the read-only support API. Neither works on the other.
+  scope: varchar("scope", { length: 20 })
+    .$type<"bot" | "support_read">()
+    .notNull()
+    .default("bot"),
   // Optional IP allowlist; when non-empty, requests from other IPs are
   // rejected even with a valid key. Requires the agent to have a static egress IP.
   allowed_ips: jsonb("allowed_ips").$type<string[]>(),
