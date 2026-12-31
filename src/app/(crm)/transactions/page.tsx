@@ -1493,6 +1493,8 @@ export default function TransactionsPage() {
   }, [draftsByTab]);
   /** Entry rows under the grid's selection, by index. */
   const selectedDraftsRef = useRef<number[]>([]);
+  /** The entry row being typed in, if any. */
+  const editingDraftRef = useRef<number | null>(null);
   const onSelectedDraftsChange = useCallback((indices: number[]) => {
     selectedDraftsRef.current = indices;
   }, []);
@@ -5020,12 +5022,20 @@ export default function TransactionsPage() {
         failures.set(draftKey(job.d), res.error ?? "Save failed");
       }
     }
-    const rejected = jobs.filter((j) => !succeeded.has(j.i)).map((j) => j.d);
+    const rejected = jobs
+      .filter((j) => !succeeded.has(j.i))
+      .map((j) => ({ at: j.i, draft: j.d }));
     if (rejected.length) {
       setDraftsByTab((prev) => ({
         ...prev,
         [tab]: padDrafts(
-          restoreDrafts(prev[tab], rejected, (d) => isBlankDraft(tab, d), selectedDraftsRef.current),
+          restoreDrafts(
+            prev[tab],
+            rejected,
+            (d) => isBlankDraft(tab, d),
+            selectedDraftsRef.current,
+            editingDraftRef.current,
+          ),
           tab,
         ),
       }));
@@ -5937,6 +5947,7 @@ export default function TransactionsPage() {
         filledFrom={filledFrom}
         draftStatus={draftStatus}
         flushRef={flushEdit}
+        editingDraftRef={editingDraftRef}
         readOnly={isViewer || tab === "rebate"}
         committedEditable={committedEditable}
         committedEditValue={committedEditValue}

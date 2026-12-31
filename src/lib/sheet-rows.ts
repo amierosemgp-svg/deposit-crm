@@ -49,16 +49,27 @@ export function moveRange(range: RowRange, map: RowMap): RowRange[] {
 }
 
 /**
- * Put rejected entry rows back below everything in use — what has been typed
- * since the save began, and the selected row — so no row anyone is on moves.
+ * Put rejected entry rows back where they were sent from.
+ *
+ * A row whose place has been typed in since the save began, or has the editor
+ * open on it, goes below everything in use instead, so nothing anyone is on
+ * moves or is written over.
  */
 export function restoreDrafts(
   drafts: string[][],
-  rejected: string[][],
+  rejected: readonly { at: number; draft: string[] }[],
   isBlank: (d: string[]) => boolean,
   selected: readonly number[],
+  editing: number | null,
 ): string[][] {
-  let at = Math.min(drafts.length, Math.max(-1, ...selected) + 1);
-  for (let i = at; i < drafts.length; i++) if (!isBlank(drafts[i])) at = i + 1;
-  return [...drafts.slice(0, at), ...rejected, ...drafts.slice(at)];
+  const out = [...drafts];
+  const displaced: string[][] = [];
+  for (const { at, draft } of rejected) {
+    if (at < out.length && at !== editing && isBlank(out[at])) out[at] = draft;
+    else displaced.push(draft);
+  }
+  if (!displaced.length) return out;
+  let at = Math.min(out.length, Math.max(-1, editing ?? -1, ...selected) + 1);
+  for (let i = at; i < out.length; i++) if (!isBlank(out[i])) at = i + 1;
+  return [...out.slice(0, at), ...displaced, ...out.slice(at)];
 }

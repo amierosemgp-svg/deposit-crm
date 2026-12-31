@@ -912,6 +912,7 @@ export function SheetGrid({
   entryColumns: entryColumnsProp,
   widthStorageKey,
   flushRef,
+  editingDraftRef,
   readOnly = false,
   noEntry = false,
   committedEditValue,
@@ -978,6 +979,8 @@ export function SheetGrid({
   flushRef?: React.MutableRefObject<
     null | (() => { draftIndex: number; col: number; value: string } | null)
   >;
+  /** Kept at the entry row the editor is open on, or null. */
+  editingDraftRef?: React.MutableRefObject<number | null>;
   readOnly?: boolean;
   /**
    * Hide the NEW ENTRIES dock while saved rows stay editable — for a list
@@ -2069,6 +2072,12 @@ export function SheetGrid({
       flushRef.current = null;
     };
   }, [flushRef, editing, commitEdit, draftStart]);
+
+  useLayoutEffect(() => {
+    if (!editingDraftRef) return;
+    editingDraftRef.current =
+      editing && editing.r >= draftStart ? editing.r - draftStart : null;
+  }, [editingDraftRef, editing, draftStart]);
 
   // ---- Google Sheets' keys ----
 
