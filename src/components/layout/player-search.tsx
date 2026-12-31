@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import type { Player } from "@/lib/types";
 import { usePlayerProfile } from "@/components/player-name-link";
+import { ClientOnly } from "@/components/client-only";
 import { initialsOf, formatRM } from "@/lib/format";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { cn } from "@/lib/utils";
@@ -158,9 +159,12 @@ export function PlayerSearch() {
           <X className="h-3.5 w-3.5" />
         </button>
       ) : (
-        <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-          {actionLabel("searchPlayers")}
-        </kbd>
+        // Browser only: the server cannot know a Mac shows ⌘E, not Ctrl+E.
+        <ClientOnly>
+          <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+            {actionLabel("searchPlayers")}
+          </kbd>
+        </ClientOnly>
       )}
 
       {showPanel && (
