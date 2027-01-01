@@ -639,6 +639,7 @@ export default function TransactionsPage() {
   const deleteExpense = useStore((s) => s.deleteExpense);
   const hydratePlayers = useStore((s) => s.hydratePlayers);
   const searchPlayers = useStore((s) => s.searchPlayers);
+  const playersByCode = useStore((s) => s.playersByCode);
   const playersByLogin = useStore((s) => s.playersByLogin);
   const deleteDeposit = useStore((s) => s.deleteDeposit);
   const deleteWithdrawal = useStore((s) => s.deleteWithdrawal);
@@ -4980,11 +4981,9 @@ export default function TransactionsPage() {
         ),
       ];
       if (unknown.length) {
-        await Promise.all(
-          unknown.map((code) =>
-            searchPlayers(code, { companyId: selectedCompanyId, limit: 5 }),
-          ),
-        );
+        // The save has begun as far as the desk can see: say so while it waits.
+        setSaving(true);
+        await playersByCode(unknown, { companyId: selectedCompanyId });
         // `parseDraft` belongs to the render before the lookup and can't see
         // who it found. Let the render that can land, and use its parser.
         flushSync(() => {});
@@ -5104,9 +5103,10 @@ export default function TransactionsPage() {
     }
     } finally {
       savingRef.current = false;
+      setSaving(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [saving, isViewer, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, reloadRows, newestRowId, playerByCode, searchPlayers, selectedCompanyId]);
+  }, [saving, isViewer, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, reloadRows, newestRowId, playerByCode, playersByCode, selectedCompanyId]);
 
   // Cmd/Ctrl+S saves the ready entry rows from anywhere on the page — and
   // preventDefault stops the browser's own "save this page" dialog.
@@ -5844,7 +5844,9 @@ export default function TransactionsPage() {
               ) : (
                 <Save className="h-3.5 w-3.5" />
               )}
-              Save {readyCount > 0 ? `${readyCount} row${readyCount === 1 ? "" : "s"}` : "rows"}
+              {saving
+                ? "Saving…"
+                : `Save ${readyCount > 0 ? `${readyCount} row${readyCount === 1 ? "" : "s"}` : "rows"}`}
               <span className="hidden text-[10px] opacity-70 lg:inline">{MOD_LABEL}S</span>
             </Button>
           )}

@@ -547,6 +547,8 @@ type Store = {
     q: string,
     opts?: { companyId?: number | null; limit?: number },
   ) => Promise<Player[]>;
+  /** The members with exactly these codes. Much quicker than a search. */
+  playersByCode: (codes: string[], opts?: { companyId?: number | null }) => Promise<Player[]>;
   /**
    * Every member holding one of these game logins, matched exactly. Null when
    * any part of the lookup failed: half an answer can't say a login is unique.
@@ -1431,12 +1433,25 @@ export const useStore = create<Store>((set, get) => {
     },
 
     searchPlayers: async (q, opts) => {
-      const qs = new URLSearchParams({ q, limit: String(opts?.limit ?? 25) });
+      const qs = new URLSearchParams({ q, limit: String(opts?.limit ?? 25), total: "0" });
       if (opts?.companyId != null) qs.set("company", String(opts.companyId));
       const res = await api<{ players: Player[] }>(`/api/players?${qs}`);
       if (!res.ok || !res.data) return [];
       mergePlayers(set, get, res.data.players);
       return res.data.players;
+    },
+
+    playersByCode: async (codes, opts) => {
+      const found: Player[] = [];
+      for (let i = 0; i < codes.length; i += 100) {
+        const qs = new URLSearchParams();
+        for (const c of codes.slice(i, i + 100)) qs.append("code", c);
+        if (opts?.companyId != null) qs.set("company", String(opts.companyId));
+        const res = await api<{ players: Player[] }>(`/api/players?${qs}`);
+        if (res.ok && res.data) found.push(...res.data.players);
+      }
+      mergePlayers(set, get, found);
+      return found;
     },
 
     playersByLogin: async (logins, opts) => {
