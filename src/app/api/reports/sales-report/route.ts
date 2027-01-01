@@ -155,6 +155,8 @@ export async function GET(request: Request) {
            WHERE ${all([
              sql`d.status <> 'failed'`,
              sql`d.player_id IS NOT NULL`,
+             // A member belongs to one casino, so this can narrow the rows read.
+             ...(p.companyId !== null ? [sql`d.company_entity_id = ${p.companyId}`] : []),
              ...inBusinessDays(sql`d.deposit_date`, p.from ?? null, p.to ?? null),
            ])}
            ORDER BY d.player_id, d.deposit_date
@@ -172,11 +174,6 @@ export async function GET(request: Request) {
            AND (${p.from ?? null}::date IS NULL OR f.first_day >= ${p.from ?? null}::date)
            AND (${p.to ?? null}::date IS NULL OR f.first_day <= ${p.to ?? null}::date)
            AND f.company_entity_id IS NOT NULL
-           ${
-             p.companyId !== null
-               ? sql`AND f.company_entity_id = ${p.companyId}`
-               : sql``
-           }
          GROUP BY 1
 `
             : sql`SELECT NULL::text AS k, 0 AS np WHERE false`

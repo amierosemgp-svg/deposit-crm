@@ -123,7 +123,7 @@ export async function GET(request: Request) {
         -- it. Same members as taking everyone's first deposit, but over the
         -- window's rows rather than the whole table.
         -- That first deposit decides whose new member they are, so the reader's
-        -- casinos and the one picked are matched against it.
+        -- casinos are matched against it.
         SELECT first_day AS day, count(*)::int AS np FROM (
           SELECT DISTINCT ON (d.player_id)
                  d.player_id, d.company_entity_id, d.deposit_date,
@@ -132,14 +132,13 @@ export async function GET(request: Request) {
            WHERE ${all([
              DEPOSIT_COUNTS,
              sql`d.player_id IS NOT NULL`,
+             // A member belongs to one casino, so this can narrow the rows read.
+             ...(p.companyId !== null ? [sql`d.company_entity_id = ${p.companyId}`] : []),
              ...inBusinessDays(sql`d.deposit_date`, p.from ?? null, p.to ?? null),
            ])}
            ORDER BY d.player_id, d.deposit_date
         ) firsts
-         WHERE ${all([
-           ...scopeDepositsAsOf(user, sql`firsts.deposit_date`, "firsts"),
-           ...(p.companyId !== null ? [sql`firsts.company_entity_id = ${p.companyId}`] : []),
-         ])} AND ${
+         WHERE ${all(scopeDepositsAsOf(user, sql`firsts.deposit_date`, "firsts"))} AND ${
            p.from
              ? sql`NOT EXISTS (
                  SELECT 1 FROM deposits d
