@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { players, referralBonuses } from "@/db/schema";
 import { AuthError, authErrorResponse, requireUser } from "@/lib/auth";
 import { jsonError } from "@/lib/api-helpers";
+import { referralPercentage } from "@/lib/referral";
 
 const downline = aliasedTable(players, "downline");
 
@@ -69,6 +70,8 @@ export async function GET(
     return Response.json({
       bonuses: rows,
       pending_total: +pendingTotal.toFixed(2),
+      // What a new bonus pays here; each row above keeps the rate it was made at.
+      rate: await referralPercentage(db, player.company_entity_id),
     });
   } catch (e) {
     return (
