@@ -34,7 +34,7 @@ import type { UserRole } from "@/lib/types";
  * short name doesn't leave a gap before the search box.
  */
 const SCOPE_TRIGGER =
-  "h-9 w-fit max-w-44 shrink-0 cursor-pointer border-transparent bg-transparent px-0 hover:bg-transparent dark:bg-transparent dark:hover:bg-transparent";
+  "h-9 w-fit max-w-44 shrink-0 cursor-pointer max-lg:min-w-0 max-lg:shrink border-transparent bg-transparent px-0 hover:bg-transparent dark:bg-transparent dark:hover:bg-transparent";
 
 /**
  * Hang the popup off the trigger's left edge instead of centring the selected
@@ -46,7 +46,7 @@ const SCOPE_CONTENT_PROPS = {
   align: "start",
   alignOffset: -6,
   alignItemWithTrigger: false,
-  className: "w-auto",
+  className: "w-auto **:data-[slot=select-item]:cursor-pointer",
 } as const;
 
 /**
@@ -270,13 +270,15 @@ export function TopNav() {
   const badgeCount = pendingIncoming.length;
 
   return (
-    <header className="relative z-50 h-14 shrink-0 border-b border-border bg-card/60 backdrop-blur-sm">
-      <div className="flex h-full items-center">
+    <header className="relative z-50 shrink-0 border-b border-border lg:h-14 bg-card/60 backdrop-blur-sm">
+      {/* One row from lg. Below it two: menu, name and buttons on the first, the
+          scope pickers and search on the second (`order-last`). */}
+      <div className="flex h-full items-center max-lg:flex-wrap">
         {/* Brand cell — same column as the sidebar (and shrinks with it), so
             everything after it lines up with the content area. */}
         <div
           className={cn(
-            "flex h-full shrink-0 items-center gap-2 transition-[width] duration-200 lg:border-r lg:border-sidebar-border",
+            "flex h-full shrink-0 items-center gap-2 transition-[width] duration-200 max-lg:h-12 max-lg:min-w-0 max-lg:flex-1 lg:border-r lg:border-sidebar-border",
             sidebarCollapsed
               ? "px-2 lg:w-16 lg:justify-center lg:px-0"
               : "pl-4 pr-2 lg:w-60",
@@ -325,120 +327,122 @@ export function TopNav() {
 
         {/* px-6 matches <main>'s inner padding, so the search box lines up
             with the page heading below it. */}
-        <div className="flex h-full min-w-0 flex-1 items-center gap-3 px-6">
-          {showLeaderSelect && (
-            <>
-              <Select
-                value={
-                  selectedLeaderId === null ? "all" : String(selectedLeaderId)
-                }
-                onValueChange={(v) =>
-                  setSelectedLeaderId(!v || v === "all" ? null : Number(v))
-                }
-                open={leaderOpen}
-                onOpenChange={(open) => {
-                  setLeaderOpen(open);
-                  setLeaderQuery("");
-                  if (open) focusSoon(leaderSearchRef);
-                }}
-                items={[
-                  { value: "all", label: "All Companies" },
-                  ...leaders.map((l) => ({
-                    value: String(l.entity_id),
-                    label: l.name,
-                  })),
-                ]}
-              >
-                <SelectTrigger className={cn(SCOPE_TRIGGER, "font-semibold")}>
-                  <SelectValue placeholder="All Companies" />
-                </SelectTrigger>
-                <SelectContent {...SCOPE_CONTENT_PROPS}>
-                  <ScopeSearch
-                    value={leaderQuery}
-                    onChange={setLeaderQuery}
-                    inputRef={leaderSearchRef}
-                    onPickFirst={() => {
-                      if (shownLeaders[0]) setSelectedLeaderId(shownLeaders[0].entity_id);
-                      else if (!leaderQuery.trim()) setSelectedLeaderId(null);
-                      setLeaderOpen(false);
-                    }}
-                  />
-                  {matches(leaderQuery, "All Companies") && (
-                    <SelectItem value="all">All Companies</SelectItem>
-                  )}
-                  {shownLeaders.map((l) => (
-                    <SelectItem key={l.entity_id} value={String(l.entity_id)}>
-                      {l.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <ScopeDivider />
-            </>
-          )}
+        <div className="flex h-full min-w-0 flex-1 items-center gap-3 px-6 max-lg:contents">
+          <div className="order-last flex h-10 w-full min-w-0 items-center gap-3 px-4 pb-1 max-sm:gap-2 lg:contents">
+            {showLeaderSelect && (
+              <>
+                <Select
+                  value={
+                    selectedLeaderId === null ? "all" : String(selectedLeaderId)
+                  }
+                  onValueChange={(v) =>
+                    setSelectedLeaderId(!v || v === "all" ? null : Number(v))
+                  }
+                  open={leaderOpen}
+                  onOpenChange={(open) => {
+                    setLeaderOpen(open);
+                    setLeaderQuery("");
+                    if (open) focusSoon(leaderSearchRef);
+                  }}
+                  items={[
+                    { value: "all", label: "All Companies" },
+                    ...leaders.map((l) => ({
+                      value: String(l.entity_id),
+                      label: l.name,
+                    })),
+                  ]}
+                >
+                  <SelectTrigger className={cn(SCOPE_TRIGGER, "font-semibold")}>
+                    <SelectValue placeholder="All Companies" />
+                  </SelectTrigger>
+                  <SelectContent {...SCOPE_CONTENT_PROPS}>
+                    <ScopeSearch
+                      value={leaderQuery}
+                      onChange={setLeaderQuery}
+                      inputRef={leaderSearchRef}
+                      onPickFirst={() => {
+                        if (shownLeaders[0]) setSelectedLeaderId(shownLeaders[0].entity_id);
+                        else if (!leaderQuery.trim()) setSelectedLeaderId(null);
+                        setLeaderOpen(false);
+                      }}
+                    />
+                    {matches(leaderQuery, "All Companies") && (
+                      <SelectItem value="all">All Companies</SelectItem>
+                    )}
+                    {shownLeaders.map((l) => (
+                      <SelectItem key={l.entity_id} value={String(l.entity_id)}>
+                        {l.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <ScopeDivider />
+              </>
+            )}
 
-          {(companies.length > 1 || selectedLeaderId !== null || !!ownCompany) && (
-            <>
-              <Select
-                value={companyValue}
-                onValueChange={(v) =>
-                  setSelectedCompanyId(!v || v === "all" ? null : Number(v))
-                }
-                open={companyOpen}
-                onOpenChange={(open) => {
-                  setCompanyOpen(open);
-                  setCompanyQuery("");
-                  if (open) focusSoon(companySearchRef);
-                }}
-              >
-                <SelectTrigger className={SCOPE_TRIGGER}>
-                  <SelectValue placeholder="All Casinos">
-                    {companyLabel}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent {...SCOPE_CONTENT_PROPS}>
-                  <ScopeSearch
-                    value={companyQuery}
-                    onChange={setCompanyQuery}
-                    inputRef={companySearchRef}
-                    onPickFirst={() => {
-                      if (shownCompanies[0]) setSelectedCompanyId(shownCompanies[0].company_id);
-                      else if (!companyQuery.trim()) setSelectedCompanyId(null);
-                      setCompanyOpen(false);
-                    }}
-                  />
-                  {!companyQuery.trim() && (
-                    <SelectItem value="all">
-                      {selectedLeaderId === null ? "All Casinos" : "All (this company)"}
-                    </SelectItem>
-                  )}
-                  {shownCompanies.length === 0 && (
-                    <p className="px-1.5 py-1 text-sm text-muted-foreground">No casino matches</p>
-                  )}
-                  {shownCompanies.map((c) => (
-                    <SelectItem key={c.company_id} value={String(c.company_id)}>
-                      {c.company_name}
-                      {/* Whose company it is. Earns its place most in the
-                          all-leaders view, where the list spans several leaders
-                          and the names alone don't say who owns what. The
-                          trigger is unaffected — it renders `companyLabel`, so
-                          the collapsed chip stays just the company name. */}
-                      {c.leader_name && (
-                        <span className="-ml-1 self-center text-[11px] text-muted-foreground/70">
-                          ({c.leader_name})
-                        </span>
-                      )}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <ScopeDivider />
-            </>
-          )}
+            {(companies.length > 1 || selectedLeaderId !== null || !!ownCompany) && (
+              <>
+                <Select
+                  value={companyValue}
+                  onValueChange={(v) =>
+                    setSelectedCompanyId(!v || v === "all" ? null : Number(v))
+                  }
+                  open={companyOpen}
+                  onOpenChange={(open) => {
+                    setCompanyOpen(open);
+                    setCompanyQuery("");
+                    if (open) focusSoon(companySearchRef);
+                  }}
+                >
+                  <SelectTrigger className={SCOPE_TRIGGER}>
+                    <SelectValue placeholder="All Casinos">
+                      {companyLabel}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent {...SCOPE_CONTENT_PROPS}>
+                    <ScopeSearch
+                      value={companyQuery}
+                      onChange={setCompanyQuery}
+                      inputRef={companySearchRef}
+                      onPickFirst={() => {
+                        if (shownCompanies[0]) setSelectedCompanyId(shownCompanies[0].company_id);
+                        else if (!companyQuery.trim()) setSelectedCompanyId(null);
+                        setCompanyOpen(false);
+                      }}
+                    />
+                    {!companyQuery.trim() && (
+                      <SelectItem value="all">
+                        {selectedLeaderId === null ? "All Casinos" : "All (this company)"}
+                      </SelectItem>
+                    )}
+                    {shownCompanies.length === 0 && (
+                      <p className="px-1.5 py-1 text-sm text-muted-foreground">No casino matches</p>
+                    )}
+                    {shownCompanies.map((c) => (
+                      <SelectItem key={c.company_id} value={String(c.company_id)}>
+                        {c.company_name}
+                        {/* Whose company it is. Earns its place most in the
+                            all-leaders view, where the list spans several leaders
+                            and the names alone don't say who owns what. The
+                            trigger is unaffected — it renders `companyLabel`, so
+                            the collapsed chip stays just the company name. */}
+                        {c.leader_name && (
+                          <span className="-ml-1 self-center text-[11px] text-muted-foreground/70">
+                            ({c.leader_name})
+                          </span>
+                        )}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <ScopeDivider />
+              </>
+            )}
 
-          <PlayerSearch />
+            <PlayerSearch />
+          </div>
 
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex items-center gap-2 max-lg:shrink-0 max-lg:pr-2 max-sm:gap-0.5">
             <ShortcutsButton />
             <KillSwitchHeaderButton />
             <ThemeToggle />
@@ -532,7 +536,7 @@ export function TopNav() {
             {me === null ? (
               <div className="flex items-center gap-2 px-1.5 py-1">
                 <Skeleton className="h-7 w-7 rounded-full" />
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-1 max-sm:hidden">
                   <Skeleton className="h-3 w-20" />
                   <Skeleton className="h-2.5 w-12" />
                 </div>
@@ -543,6 +547,7 @@ export function TopNav() {
                   render={(props) => (
                     <button
                       {...props}
+                      aria-label={`Account: ${me.full_name}`}
                       className="flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 hover:bg-muted"
                     >
                       <Avatar className="h-7 w-7">
@@ -550,7 +555,7 @@ export function TopNav() {
                           {initialsOf(me.full_name)}
                         </AvatarFallback>
                       </Avatar>
-                      <div className="flex flex-col items-start leading-tight">
+                      <div className="flex flex-col items-start leading-tight max-sm:hidden">
                         <span className="text-xs font-medium">{me.full_name}</span>
                         <span className="text-[10px] text-muted-foreground">
                           {ROLE_LABELS[me.role]}

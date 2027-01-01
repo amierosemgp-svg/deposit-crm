@@ -1272,7 +1272,7 @@ export default function PlayersPage() {
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {/* Worksheet tabs — Excel style, same as Transactions. */}
-      <div className="flex shrink-0 items-end gap-0.5 border-b border-border bg-muted/40 px-2 pt-1.5">
+      <div className="flex shrink-0 items-end gap-0.5 border-b border-border bg-muted/40 px-2 pt-1.5 max-lg:flex-wrap">
         {tabs.map(({ key, label }) => (
           <button
             key={key}
@@ -1291,7 +1291,7 @@ export default function PlayersPage() {
             {label}
           </button>
         ))}
-        <span className="ml-3 pb-1.5 text-[11px] text-muted-foreground">
+        <span className="ml-3 pb-1.5 text-[11px] text-muted-foreground max-lg:-mx-2 max-lg:w-[calc(100%+1rem)] max-lg:border-t max-lg:bg-background max-lg:px-3 max-lg:pt-1.5">
           {tab === "players"
             ? "Entry: Name · Member Code — use New player for anything more"
             : tab === "archived"

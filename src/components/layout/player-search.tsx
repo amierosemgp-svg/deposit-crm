@@ -127,48 +127,55 @@ export function PlayerSearch() {
   const showPanel = open && query.trim().length > 0;
 
   return (
-    <div ref={rootRef} className="relative w-[260px]">
-      <Search className="absolute left-0 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-      <input
-        ref={inputRef}
-        value={query}
-        onChange={(e) => {
-          setQuery(e.target.value);
-          setHighlight(0);
-          setOpen(true);
-        }}
-        onFocus={() => setOpen(true)}
-        onKeyDown={onKeyDown}
-        placeholder="Search players…"
-        aria-label="Search players"
-        // Borderless to match the scope pickers beside it — the caret is the
-        // focus cue, and the header's divider lines do the separating.
-        className="h-9 w-full border-none bg-transparent pl-6 pr-14 text-sm outline-none"
-      />
-      {query ? (
-        <button
-          onClick={() => {
-            setQuery("");
-            inputRef.current?.focus();
+    // On a phone the box shares its row with the pickers: it takes most of the
+    // row while in use, and its results hang off the header at full width.
+    <div
+      ref={rootRef}
+      className="w-[260px] max-sm:w-auto max-sm:min-w-20 max-sm:flex-1 max-sm:focus-within:min-w-3/5 sm:relative"
+    >
+      <div className="relative">
+        <Search className="absolute left-0 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+        <input
+          ref={inputRef}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setHighlight(0);
+            setOpen(true);
           }}
-          aria-label="Clear search"
-          // Same chip treatment as the shortcut badge it replaces, so the right end
-          // of the borderless field doesn't change shape as you type.
-          className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 cursor-pointer items-center rounded border bg-muted p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      ) : (
-        // Browser only: the server cannot know a Mac shows ⌘E, not Ctrl+E.
-        <ClientOnly>
-          <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-            {actionLabel("searchPlayers")}
-          </kbd>
-        </ClientOnly>
-      )}
+          onFocus={() => setOpen(true)}
+          onKeyDown={onKeyDown}
+          placeholder="Search players…"
+          aria-label="Search players"
+          // Borderless to match the scope pickers beside it — the caret is the
+          // focus cue, and the header's divider lines do the separating.
+          className="h-9 w-full border-none bg-transparent pl-6 pr-14 text-sm outline-none max-sm:pr-8 max-sm:placeholder-shown:pr-0"
+        />
+        {query ? (
+          <button
+            onClick={() => {
+              setQuery("");
+              inputRef.current?.focus();
+            }}
+            aria-label="Clear search"
+            // Same chip treatment as the shortcut badge it replaces, so the right end
+            // of the borderless field doesn't change shape as you type.
+            className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 cursor-pointer items-center rounded border bg-muted p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        ) : (
+          // Browser only: the server cannot know a Mac shows ⌘E, not Ctrl+E.
+          <ClientOnly>
+            <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground max-sm:hidden">
+              {actionLabel("searchPlayers")}
+            </kbd>
+          </ClientOnly>
+        )}
+      </div>
 
       {showPanel && (
-        <div className="absolute left-0 right-0 top-full z-50 mt-1 overflow-hidden rounded-md border bg-popover shadow-lg">
+        <div className="absolute left-0 right-0 top-full z-50 mt-1 overflow-hidden rounded-md border bg-popover shadow-lg max-sm:inset-x-2">
           {results.length === 0 ? (
             <p className="px-3 py-3 text-[12px] text-muted-foreground">
               No player matches “{query.trim()}”.
