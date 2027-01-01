@@ -4218,10 +4218,14 @@ export default function TransactionsPage() {
         : [],
     [tab, selectedNumericIds, transferByIdMap],
   );
-  const freeCreditById = useMemo(
-    () => new Map(freeCredits.map((f) => [f.transaction_id, f])),
-    [freeCredits],
-  );
+  // These three ledgers are only re-read once a minute, while the range rows
+  // are patched by every edit: the range copy has to win, or the delete box
+  // names the amount from before the edit.
+  const freeCreditById = useMemo(() => {
+    const m = new Map(freeCredits.map((f) => [f.transaction_id, f]));
+    for (const f of (rangeRows.freecredit?.rows ?? []) as FreeCredit[]) m.set(f.transaction_id, f);
+    return m;
+  }, [freeCredits, rangeRows.freecredit]);
   const selectedFreeCredits = useMemo(
     () =>
       tab === "freecredit"
@@ -4338,8 +4342,14 @@ export default function TransactionsPage() {
   const cashOutById = useMemo(() => {
     const m = new Map<number, BankCashOut>();
     for (const c of cashOuts) m.set(c.cash_out_id, c);
+    for (const c of (rangeRows.leaderwithdrawal?.rows ?? []) as BankCashOut[]) m.set(c.cash_out_id, c);
     return m;
-  }, [cashOuts]);
+  }, [cashOuts, rangeRows.leaderwithdrawal]);
+  const leaderTransferById = useMemo(() => {
+    const m = new Map(leaderTransfers.map((t) => [t.transfer_id, t]));
+    for (const t of (rangeRows.leadertransfer?.rows ?? []) as LeaderTransferRow[]) m.set(t.transfer_id, t);
+    return m;
+  }, [leaderTransfers, rangeRows.leadertransfer]);
   const selectedCashOuts = useMemo(
     () =>
       tab === "leaderwithdrawal"
@@ -4353,10 +4363,10 @@ export default function TransactionsPage() {
     () =>
       tab === "leadertransfer"
         ? selectedNumericIds
-            .map((id) => leaderTransfers.find((t) => t.transfer_id === id))
+            .map((id) => leaderTransferById.get(id))
             .filter((t): t is LeaderTransferRow => !!t)
         : [],
-    [tab, selectedNumericIds, leaderTransfers],
+    [tab, selectedNumericIds, leaderTransferById],
   );
   const rebateById = useMemo(() => {
     const m = new Map<number, RebatePayoutLedgerRow>();
@@ -5420,7 +5430,7 @@ export default function TransactionsPage() {
     }
     if (confirming.kind === "delete-leadertransfer") {
       const list = confirming.ids
-        .map((id) => leaderTransfers.find((t) => t.transfer_id === id))
+        .map((id) => leaderTransferById.get(id))
         .filter((t): t is LeaderTransferRow => !!t);
       return {
         title: `Delete ${list.length} settlement${list.length === 1 ? "" : "s"}?`,
@@ -5551,7 +5561,7 @@ export default function TransactionsPage() {
     cashOutById, rebateById, accountById, freeCreditById, transferByIdMap,
     runBulk, rejectDeposit, rejectWithdrawal, deleteExpense, reverseBankCashOut,
     deleteDeposit, deleteWithdrawal, deleteFreeCredit, deleteGameTransfer, deleteCashOut, deleteLeaderTransfer,
-    leaderTransfers, userName, transferEndLabel,
+    leaderTransferById, userName, transferEndLabel,
     loadCashOuts, loadRebatePayouts, loadFreeCredits, loadLeaderTransfers,
   ]);
 

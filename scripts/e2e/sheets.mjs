@@ -151,6 +151,10 @@ for (const [sheet, table, key, amount, owner, fill, edits] of SHEETS) {
   await row.locator("td").nth(at("Amount")).click();
   await page.waitForTimeout(350);
   await page.getByRole("button", { name: /^Delete/ }).first().click();
+  // The box must name what the row holds now, not what it held before the edits.
+  const box = await page.getByRole("dialog").innerText();
+  const now = Number((await stored())[amount]).toFixed(2);
+  ok(`${sheet}: the delete box shows the saved amount`, box.includes(now), `saved ${now}, box: ${box.replace(/\s+/g, " ").slice(-90)}`);
   await page.getByRole("dialog").getByRole("button", { name: /delete/i }).last().click();
   ok(`${sheet}: delete`, await until(async () => !(await stored()), 9000), await toast());
   ok(`${sheet}: it leaves the sheet`, await until(async () => (await row.count()) === 0, 6000));
