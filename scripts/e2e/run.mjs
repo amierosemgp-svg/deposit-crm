@@ -99,7 +99,7 @@ try {
   ];
   const results = await Promise.all([
     lane(["second ID", "second-id.mjs", ids.id], ["transfers", "transfers.mjs", ids.id], ["players list", "players-list.mjs", ids.id]),
-    lane(["menu on small screens", "menu.mjs", ids.id]),
+    lane(["menu on small screens", "menu.mjs", ids.id], ["new players in reports", "new-players.mjs", ids.id]),
     lane(...sheets(cash, "Deposit,Withdrawal")),
     lane(...sheets(credit, "Free Credit,Game Transfer"), ["first save", "first-save.mjs", credit.id]),
     lane(...sheets(desk, "Clear Bank,Leader Transfer,Expenses,Claims")),

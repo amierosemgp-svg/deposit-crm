@@ -17,6 +17,7 @@ customers: never commit it, a dump of it, or a screenshot.
 | `transfers.mjs` | transfers from an empty, part-covered and full wallet, edited and undone; who may undo one |
 | `first-save.mjs` | a member code the page has never met saves once |
 | `players-list.mjs` | the roster and its search page past 200 |
+| `new-players.mjs` | the Daily and Sales reports count only the casino asked for, and only what the reader may see |
 | `menu.mjs` | on narrow screens the top bar opens the menu as a drawer |
 
 Each test that moves money gets its own casino. Two sharing one would read

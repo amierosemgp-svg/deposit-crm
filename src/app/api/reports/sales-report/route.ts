@@ -149,7 +149,7 @@ export async function GET(request: Request) {
             : sql`f.company_entity_id::text`
         } AS k, count(*)::int AS np FROM (
           SELECT DISTINCT ON (d.player_id)
-                 d.player_id, d.company_entity_id,
+                 d.player_id, d.company_entity_id, d.deposit_date,
                  ${businessDay(sql`d.deposit_date`)} AS first_day
             FROM deposits d
            WHERE ${all([
@@ -161,7 +161,7 @@ export async function GET(request: Request) {
         ) f
          -- Their first in the window is their first ever when nothing came
          -- before it — read over the window's rows, not the whole table.
-         WHERE ${
+         WHERE ${all(scopeDepositsAsOf(user, sql`f.deposit_date`, "f"))} AND ${
            p.from
              ? sql`NOT EXISTS (
                  SELECT 1 FROM deposits d

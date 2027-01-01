@@ -122,18 +122,24 @@ export async function GET(request: Request) {
         -- Read as: members who deposited inside the window and never before
         -- it. Same members as taking everyone's first deposit, but over the
         -- window's rows rather than the whole table.
+        -- That first deposit decides whose new member they are, so the reader's
+        -- casinos and the one picked are matched against it.
         SELECT first_day AS day, count(*)::int AS np FROM (
-          SELECT d.player_id,
-                 min(${businessDay(sql`d.deposit_date`)}) AS first_day
+          SELECT DISTINCT ON (d.player_id)
+                 d.player_id, d.company_entity_id, d.deposit_date,
+                 ${businessDay(sql`d.deposit_date`)} AS first_day
             FROM deposits d
            WHERE ${all([
              DEPOSIT_COUNTS,
              sql`d.player_id IS NOT NULL`,
              ...inBusinessDays(sql`d.deposit_date`, p.from ?? null, p.to ?? null),
            ])}
-           GROUP BY 1
+           ORDER BY d.player_id, d.deposit_date
         ) firsts
-         WHERE ${
+         WHERE ${all([
+           ...scopeDepositsAsOf(user, sql`firsts.deposit_date`, "firsts"),
+           ...(p.companyId !== null ? [sql`firsts.company_entity_id = ${p.companyId}`] : []),
+         ])} AND ${
            p.from
              ? sql`NOT EXISTS (
                  SELECT 1 FROM deposits d
