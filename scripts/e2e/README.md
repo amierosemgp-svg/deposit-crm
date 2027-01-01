@@ -1,0 +1,24 @@
+# End-to-end tests
+
+```bash
+pnpm build && pnpm test:e2e
+```
+
+`run.mjs` copies a local database, starts the build on port 3077, runs every
+test below on the copy, then stops the server and drops the copy. A little over
+a minute. It needs a local Postgres holding a copy of real data, named in
+`E2E_TEMPLATE` (default `crm_rehearse_greatchina_1231`). That data is real
+customers: never commit it, a dump of it, or a screenshot.
+
+| Test | Covers |
+|---|---|
+| `sheets.mjs` | add, edit and delete on all eight sheets, as an admin and as CS through the login page, with every balance back at the end |
+| `second-id.mjs` | a member with two IDs in one game: which is used, and undoing rows booked before the second was linked |
+| `transfers.mjs` | transfers from an empty, part-covered and full wallet, edited and undone; who may undo one |
+| `first-save.mjs` | a member code the page has never met saves once |
+| `players-list.mjs` | the roster and its search page past 200 |
+
+Each test that moves money gets its own casino. Two sharing one would read
+each other's balances as mistakes. One that counts rows counts only its own.
+
+If Playwright is missing: `npx playwright install chromium-headless-shell`.

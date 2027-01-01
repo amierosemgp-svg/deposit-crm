@@ -7,6 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "check": "tsc --noEmit && eslint .",
+    "test:e2e": "node scripts/e2e/run.mjs",
     "db:push": "drizzle-kit push",
     "db:seed": "tsx --env-file=.env.local src/db/seed.ts",
     "bot:replay": "tsx --env-file=.env.local scripts/replay-bot.ts"
