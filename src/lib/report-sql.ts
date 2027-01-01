@@ -192,6 +192,39 @@ export function scopeByPlayerAsOf(
 }
 
 /**
+ * Rows that belong to an entity directly, with no deposit or player to scope
+ * them through: free credit by `t.entity_id`, bank accounts by `ba.entity_id`.
+ * Takes the picked casino too, because picking one must narrow what the reader
+ * may see and never replace it.
+ *
+ * Nothing picked, or a casino that is theirs today: every row of it. A casino a
+ * leader used to run: the rows dated while they ran it, like its deposits.
+ * Anything else: nothing.
+ *
+ * `dateColumn` is null for a bank account, which has no date of its own. A past
+ * leader then reaches the account, so only ask for its balance on days that
+ * come from rows judged by date.
+ */
+export function scopeByEntityAsOf(
+  user: AuthedUser,
+  companyId: number | null,
+  column: SQL,
+  dateColumn: SQL | null,
+): SQL[] {
+  const owned = user.ownedEntityIds;
+  if (companyId === null) {
+    if (owned === null) return [];
+    return [owned.length ? inList(column, owned) : sql`false`];
+  }
+  const picked = sql`${column} = ${companyId}`;
+  if (owned === null || owned.includes(companyId)) return [picked];
+  if (user.role !== "company_leader") return [sql`false`];
+  return dateColumn
+    ? [picked, leaderOwnedAt(leaderEntitiesOf(user), column, dateColumn)]
+    : [picked, ...everLedBy(user, column)];
+}
+
+/**
  * The deposits this user may see. Mirrors depositScopeFilter (api-helpers) for
  * raw SQL, where the drizzle query builder is not in play. `d` is the alias.
  */

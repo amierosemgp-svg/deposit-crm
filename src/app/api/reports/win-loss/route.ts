@@ -10,6 +10,7 @@ import {
   RB_AT,
   DEPOSIT_COUNTS,
   parseReportParams,
+  scopeByEntityAsOf,
   scopeByPlayerAsOf,
   scopeDepositsAsOf,
   WITHDRAWAL_COUNTS,
@@ -54,15 +55,7 @@ export async function GET(request: Request) {
 
     const fw: SQL[] = [IS_FREE_CREDIT];
     fw.push(...inBusinessDays(sql`t.created_at`, p.from ?? null, p.to ?? null));
-    if (p.companyId !== null) fw.push(sql`t.entity_id = ${p.companyId}`);
-    else if (user.ownedEntityIds !== null) {
-      fw.push(
-        sql`t.entity_id IN (${sql.join(
-          user.ownedEntityIds.map((id) => sql`${id}`),
-          sql`, `,
-        )})`,
-      );
-    }
+    fw.push(...scopeByEntityAsOf(user, p.companyId, sql`t.entity_id`, sql`t.created_at`));
 
     // Recommend bonuses are money out too, and touch no deposit row — left out,
     // the result is overstated by everything ever paid to an upline.

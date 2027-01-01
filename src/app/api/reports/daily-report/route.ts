@@ -12,6 +12,7 @@ import {
   DEPOSIT_COUNTS,
   everLedBy,
   parseReportParams,
+  scopeByEntityAsOf,
   scopeByPlayerAsOf,
   scopeDepositsAsOf,
   WITHDRAWAL_COUNTS,
@@ -69,15 +70,7 @@ export async function GET(request: Request) {
     // mistake was made on is failed, which already took it off sales.
     const fw: SQL[] = [IS_FREE_CREDIT];
     fw.push(...inBusinessDays(sql`t.created_at`, p.from ?? null, p.to ?? null));
-    if (p.companyId !== null) fw.push(sql`t.entity_id = ${p.companyId}`);
-    else if (user.ownedEntityIds !== null) {
-      fw.push(
-        sql`t.entity_id IN (${sql.join(
-          user.ownedEntityIds.map((id) => sql`${id}`),
-          sql`, `,
-        )})`,
-      );
-    }
+    fw.push(...scopeByEntityAsOf(user, p.companyId, sql`t.entity_id`, sql`t.created_at`));
 
     // Recommend bonuses are money out too, and touch no deposit row — left out,
     // the result is overstated by everything ever paid to an upline.
@@ -86,16 +79,9 @@ export async function GET(request: Request) {
     if (p.to) rw.push(sql`${businessDay(RB_AT)} <= ${p.to}::date`);
     if (p.companyId !== null) rw.push(sql`up.company_entity_id = ${p.companyId}`);
 
-    // Bank accounts whose movements make up the balance line.
-    const bankScope =
-      p.companyId !== null
-        ? sql`ba.entity_id = ${p.companyId}`
-        : user.ownedEntityIds !== null
-          ? sql`ba.entity_id IN (${sql.join(
-              user.ownedEntityIds.map((id) => sql`${id}`),
-              sql`, `,
-            )})`
-          : sql`true`;
+    // Bank accounts whose movements make up the balance line. Every day it is
+    // asked for comes from a row above, each already judged by its own date.
+    const bankScope = all(scopeByEntityAsOf(user, p.companyId, sql`ba.entity_id`, null));
 
     // Every movement the balance line winds back, totalled per day in one pass.
     // Summing "everything since" from the rows themselves, once per day of the

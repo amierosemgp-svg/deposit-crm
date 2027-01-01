@@ -13,7 +13,7 @@ import { formatCode } from "@/lib/lead-lists";
  */
 export async function GET(request: Request) {
   try {
-    await requireUser();
+    const user = await requireUser();
     const url = new URL(request.url);
     const phone = url.searchParams.get("phone")?.trim();
     const companyId = Number(url.searchParams.get("company_entity_id"));
@@ -31,8 +31,10 @@ export async function GET(request: Request) {
       .innerJoin(leadLists, eq(leadLists.list_id, listLeads.list_id))
       .where(sql`lower(${people.contact_number}) = lower(${phone})`);
 
-    // The distributions of those lists to this company, if any.
-    const dists = Number.isFinite(companyId)
+    // The distributions of those lists to this company, if any — and only if
+    // it is the reader's: the prefix and next code are that casino's own.
+    const mayAsk = user.ownedEntityIds === null || user.ownedEntityIds.includes(companyId);
+    const dists = mayAsk && Number.isFinite(companyId)
       ? await db
           .select()
           .from(listDistributions)
