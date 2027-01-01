@@ -118,6 +118,8 @@ export function useSheetRows<Tab extends string>(
       totals: boolean,
       signal?: AbortSignal,
     ): Promise<SheetPage | null> => {
+      // Claims come whole with /api/state; asking here only ever got a 400.
+      if (which === "claim") return null;
       const qs = new URLSearchParams({ sheet: which });
       for (const [k, v] of Object.entries(only)) if (v !== undefined) qs.set(k, String(v));
       if (!totals) qs.set("totals", "0");

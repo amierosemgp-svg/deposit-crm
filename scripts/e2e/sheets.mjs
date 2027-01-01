@@ -76,6 +76,10 @@ function moved(before, after) {
 }
 
 const { browser, page, errors, until, toast } = await openBrowser({ userId: cs ? undefined : await admin(company) });
+const refused = [];
+page.on("response", (r) => {
+  if (r.url().includes("/api/worksheet/rows") && r.status() >= 400) refused.push(`${r.status()} ${r.url().split("?")[1]}`);
+});
 if (cs) {
   const { username } = await one("select username from users where user_id = $1", [cs]);
   await page.goto(`${BASE}/login`);
@@ -162,6 +166,7 @@ for (const [sheet, table, key, amount, owner, fill, edits] of SHEETS) {
   const left = moved(start, await money());
   ok(`${sheet}: every balance is back`, !left, left);
 }
+ok("no read of a sheet is refused", !refused.length, refused[0]);
 ok("no page errors", !errors.length, errors.slice(0, 2).join(" | "));
 await browser.close();
 await finish();
