@@ -14,6 +14,7 @@ import {
   entities,
   claims,
   expenses,
+  gameCredits,
   gameTransfers,
   players,
   providerBoAccounts,
@@ -67,9 +68,13 @@ let lastSweptAt = 0;
  * Returns every collection the UI needs, filtered by the user's role scope.
  * The frontend polls this (10s) for live updates.
  */
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const user = await requireUser();
+    // Screens ask GET /api/game-credits for the balances they show, and say so
+    // here. A tab opened before that existed doesn't, and has no other way to
+    // get them: it keeps receiving every balance until it is next reloaded.
+    const wantBalances = new URL(request.url).searchParams.get("balances") !== "0";
 
     /**
      * The roster is no longer sent here at all.
@@ -329,6 +334,7 @@ export async function GET() {
     const [
       scopedDeposits,
       scopedWithdrawals,
+      scopedCredits,
       scopedGameTransfers,
       scopedBankTransfers,
       scopedBoAccounts,
@@ -370,6 +376,9 @@ export async function GET() {
             )
             .orderBy(desc(withdrawals.created_at))
             .limit(500)
+        : Promise.resolve([]),
+      canSeePlayers && wantBalances
+        ? db.select().from(gameCredits).where(inPlayerScope(gameCredits.player_id))
         : Promise.resolve([]),
       canSeePlayers
         ? db
@@ -632,7 +641,7 @@ export async function GET() {
       playerCounts,
       deposits: scopedDeposits,
       withdrawals: scopedWithdrawals,
-      // No game balances: the screens that show them ask GET /api/game-credits.
+      ...(wantBalances ? { gameCredits: scopedCredits } : {}),
       gameTransfers: scopedGameTransfers,
       bankAccounts: scopedAccounts,
       transferAccounts,

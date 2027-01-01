@@ -785,7 +785,7 @@ export const useStore = create<Store>((set, get) => {
     },
 
     refresh: async () => {
-      const res = await api<StateResponse>("/api/state");
+      const res = await api<StateResponse>("/api/state?balances=0");
       if (!res.ok) {
         if (res.status === 401 && typeof window !== "undefined") {
           // The token may still verify at the Edge proxy (e.g. it was killed by
