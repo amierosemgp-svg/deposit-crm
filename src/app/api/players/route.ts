@@ -267,10 +267,12 @@ export async function GET(request: Request) {
                  WHERE d.player_id = p.player_id AND d.status <> 'failed')) AS row
         FROM players p
        WHERE ${where}
-       -- Newest first, player_id breaking ties: a bulk import gives every row
+       -- A search for a whole member code answers with that member first: every
+       -- longer code contains it, and a short page would leave it out.
+       -- Then newest first, player_id breaking ties: a bulk import gives every row
        -- the same registration_date, and without the tiebreak the same member
        -- can appear on two pages and another on none.
-       ORDER BY p.registration_date DESC, p.player_id DESC
+       ORDER BY ${q ? sql`(lower(p.username) = ${q}) DESC,` : sql``} p.registration_date DESC, p.player_id DESC
        LIMIT ${limit} OFFSET ${offset}`);
 
     const [totals] = (await db.execute(sql`

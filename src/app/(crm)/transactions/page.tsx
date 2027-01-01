@@ -3520,6 +3520,11 @@ export default function TransactionsPage() {
     [tab, rows, REPARSE_EDIT, parseByTab, parseLeaderWithdrawalDraft, reloadRows, refresh],
   );
   const parseDraft = parseByTab[tab];
+  // The parsers as of the latest render, for a save that waited on a lookup.
+  const parseByTabRef = useRef(parseByTab);
+  useLayoutEffect(() => {
+    parseByTabRef.current = parseByTab;
+  }, [parseByTab]);
 
   const draftKey = useCallback((d: string[]) => `${tab}:${d.join(" ")}`, [tab]);
 
@@ -4955,6 +4960,7 @@ export default function TransactionsPage() {
       flushEdit.current?.();
     });
     let drafts = draftsRef.current[tab];
+    let parse = parseDraft;
 
     /**
      * Resolve any member code we have not met before saving.
@@ -4979,6 +4985,10 @@ export default function TransactionsPage() {
             searchPlayers(code, { companyId: selectedCompanyId, limit: 5 }),
           ),
         );
+        // `parseDraft` belongs to the render before the lookup and can't see
+        // who it found. Let the render that can land, and use its parser.
+        flushSync(() => {});
+        parse = parseByTabRef.current[tab];
         // The desk may have kept typing while that was out. No second flush:
         // it would cut a "50" being typed into a "5" and a "0".
         drafts = draftsRef.current[tab];
@@ -4986,7 +4996,7 @@ export default function TransactionsPage() {
     }
 
     const jobs = drafts
-      .map((d, i) => ({ d, i, parsed: parseDraft(d) }))
+      .map((d, i) => ({ d, i, parsed: parse(d) }))
       .filter((j) => !isBlankDraft(tab, j.d) && j.parsed.ok) as Array<{
       d: string[];
       i: number;
@@ -4996,7 +5006,7 @@ export default function TransactionsPage() {
       // The reason was only ever a tooltip on the ! marker, which is a hard
       // place to find an answer when the save just refused. Say it outright.
       const why = drafts
-        .map((d, i) => ({ d, i, parsed: parseDraft(d) }))
+        .map((d, i) => ({ d, i, parsed: parse(d) }))
         .filter((j) => !isBlankDraft(tab, j.d) && !j.parsed.ok)
         .map((j) => `Row ${j.i + 1}: ${(j.parsed as { error?: string }).error ?? "incomplete"}`);
       toast.error("No rows saved", {
