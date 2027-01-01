@@ -243,6 +243,9 @@ type Store = {
   /** Sidebar collapsed to an icon rail (toggled from the top nav). */
   sidebarCollapsed: boolean;
   toggleSidebar: () => void;
+  /** The menu drawer, used below lg where the sidebar is not docked. */
+  mobileMenuOpen: boolean;
+  setMobileMenuOpen: (open: boolean) => void;
 
   /** Company selector in the top nav — null = all visible companies. */
   selectedCompanyId: number | null;
@@ -771,6 +774,8 @@ export const useStore = create<Store>((set, get) => {
     sidebarCollapsed: false,
     toggleSidebar: () =>
       set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+    mobileMenuOpen: false,
+    setMobileMenuOpen: (open) => set({ mobileMenuOpen: open }),
 
     selectedCompanyId: null,
     setSelectedCompanyId: (companyId) => set({ selectedCompanyId: companyId }),

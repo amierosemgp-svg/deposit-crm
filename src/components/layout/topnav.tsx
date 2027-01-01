@@ -133,6 +133,8 @@ export function TopNav() {
   const setSelectedLeaderId = useStore((s) => s.setSelectedLeaderId);
   const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
+  const mobileMenuOpen = useStore((s) => s.mobileMenuOpen);
+  const setMobileMenuOpen = useStore((s) => s.setMobileMenuOpen);
   const notifications = useStore((s) => s.notifications);
   const clearNotifications = useStore((s) => s.clearNotifications);
   const logout = useStore((s) => s.logout);
@@ -280,8 +282,19 @@ export function TopNav() {
               : "pl-4 pr-2 lg:w-60",
           )}
         >
-          {/* Hidden only on lg+, where the collapse actually applies — below
-              that there is no sidebar and no toggle to bring the brand back. */}
+          {/* Below lg the sidebar is not docked: this opens it as a drawer. */}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Open menu"
+            aria-haspopup="dialog"
+            aria-expanded={mobileMenuOpen}
+            title="Menu"
+            className="-ml-2 inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground lg:hidden"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
+          {/* Hidden only on lg+, where the collapse actually applies. */}
           <div
             className={cn(
               "flex min-w-0 flex-1 flex-col leading-tight",
