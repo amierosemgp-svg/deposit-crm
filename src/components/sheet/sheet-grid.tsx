@@ -1240,7 +1240,10 @@ export function SheetGrid({
   // How many of the latest committed rows are rendered; older ones mount as
   // the user scrolls up past the sentinel.
   const [visibleCount, setVisibleCount] = useState(LOAD_CHUNK);
-  const hiddenAbove = Math.max(0, rows.length - visibleCount);
+  // A list its owner pages from the bottom (the member roster) shows all it
+  // holds: trimmed to the latest chunk, its first rows would vanish when the
+  // second page landed, and the next page waits for nothing to be hidden.
+  const hiddenAbove = onLoadMore ? 0 : Math.max(0, rows.length - visibleCount);
   const visibleRows = hiddenAbove ? rows.slice(hiddenAbove) : rows;
   const topSentinelRef = useRef<HTMLTableRowElement>(null);
   // scrollHeight snapshot taken when a chunk load starts, so the viewport can
@@ -2513,7 +2516,8 @@ export function SheetGrid({
     if (focusKey === undefined) return;
     const t = setTimeout(() => {
       if (rows.length > 0) {
-        moveTo(rows.length - 1, 0);
+        // A list paged from the bottom runs newest first, so its newest is row 1.
+        moveTo(onLoadMore ? 0 : rows.length - 1, 0);
       } else {
         const c = columns.findIndex((col) => col.entry);
         moveTo(draftStart, Math.max(0, c));
