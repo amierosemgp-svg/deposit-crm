@@ -146,6 +146,21 @@ function leaderOwnedAt(
 }
 
 /**
+ * The casinos a leader has ever held, as a filter on `companyColumn`. Nothing
+ * for anyone else. Adds no meaning to the as-of test above, which every row
+ * still has to pass; it gives the company index something to look up, where the
+ * as-of test alone reads every casino's rows to find one leader's.
+ */
+export const everLedBy = (user: AuthedUser, companyColumn: SQL): SQL[] =>
+  user.role === "company_leader"
+    ? [
+        sql`${companyColumn} = ANY(ARRAY(
+          SELECT cl.company_entity_id FROM company_leaders cl
+           WHERE ${inList(sql`cl.leader_entity_id`, leaderEntitiesOf(user))}))`,
+      ]
+    : [];
+
+/**
  * The deposits this user may see in a *report*, judged per row.
  *
  * Same shape as scopeDeposits for everyone who is not a leader; a leader gets
