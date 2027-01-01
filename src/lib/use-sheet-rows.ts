@@ -22,10 +22,10 @@ const BULK_ROWS = 2000;
  * so — the count and the sums still cover the whole range.
  */
 export const MAX_SEARCH_ROWS = 60_000;
-/** The newest rows the 10s heartbeat re-reads. */
+/** The newest rows each heartbeat re-reads. */
 const HEAD_ROWS = 300;
-/** Every 30th beat (5 minutes) re-reads every row loaded so far instead. */
-export const FULL_EVERY_BEATS = 30;
+/** Every 5th beat (5 minutes) re-reads every row loaded so far instead. */
+export const FULL_EVERY_BEATS = 5;
 /**
  * The sheets big enough to load as they are scrolled. The server knows these
  * two's sums the way the sheet counts them; the others hold a few hundred rows

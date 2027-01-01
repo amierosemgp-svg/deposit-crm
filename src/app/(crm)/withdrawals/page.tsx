@@ -288,11 +288,13 @@ export default function WithdrawalsPage() {
     setBulkPulling(true);
     let ok = 0;
     let failed = 0;
-    for (const id of pullable) {
-      const res = await pullCredits(id);
-      if (res.ok) ok += 1;
-      else failed += 1;
-    }
+    await useStore.getState().batch(async () => {
+      for (const id of pullable) {
+        const res = await pullCredits(id);
+        if (res.ok) ok += 1;
+        else failed += 1;
+      }
+    });
     setBulkPulling(false);
     setSelectedIds(new Set());
     if (ok > 0)

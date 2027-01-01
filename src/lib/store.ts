@@ -259,6 +259,10 @@ type Store = {
 
   // --- hydration ---
   refresh: () => Promise<void>;
+  /** One re-read shortly after the last of several quick edits. */
+  refreshSoon: () => void;
+  /** Run several actions with one re-read at the end instead of one each. */
+  batch: <T>(run: () => Promise<T>) => Promise<T>;
   startPolling: () => void;
   stopPolling: () => void;
 
@@ -684,6 +688,16 @@ type Store = {
 };
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+/** How often an idle tab re-reads; a save or an action re-reads at once. */
+export const POLL_MS = 60_000;
+/** Edits close together share one re-read, this long after the last. */
+const SETTLE_MS = 400;
+let soonTimer: ReturnType<typeof setTimeout> | null = null;
+/** Bulk actions running: their rows share one re-read at the end. */
+let batches = 0;
+/** Edits shown before the server confirmed them: how many are out, and a count of all. */
+let editsOut = 0;
+let editCount = 0;
 let knownDepositIds: Set<number> | null = null;
 
 /** Player ids hydratePlayers has asked for and not heard back on. */
@@ -716,7 +730,7 @@ export const useStore = create<Store>((set, get) => {
     const res = await api(path, init);
     if (!res.ok) return { ok: false, error: res.error };
     if (okMessage) get().pushNotification(okMessage);
-    await get().refresh();
+    if (!batches) await get().refresh();
     return { ok: true };
   }
 
@@ -784,7 +798,31 @@ export const useStore = create<Store>((set, get) => {
       return true;
     },
 
+    refreshSoon: () => {
+      if (soonTimer) clearTimeout(soonTimer);
+      soonTimer = setTimeout(() => {
+        soonTimer = null;
+        void get().refresh();
+      }, SETTLE_MS);
+    },
+
+    batch: async (run) => {
+      batches++;
+      try {
+        return await run();
+      } finally {
+        batches--;
+        if (!batches) await get().refresh();
+      }
+    },
+
     refresh: async () => {
+      const editsBefore = editCount;
+      // The minute runs from the last read, whatever asked for it.
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = setInterval(() => void get().refresh(), POLL_MS);
+      }
       const res = await api<StateResponse>("/api/state?balances=0");
       if (!res.ok) {
         if (res.status === 401 && typeof window !== "undefined") {
@@ -795,6 +833,12 @@ export const useStore = create<Store>((set, get) => {
           await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
           window.location.href = "/login";
         }
+        return;
+      }
+      // An edit made while this was on its way may not be in it, and applying it
+      // would flip that row back. Read again once the edit has settled.
+      if (editsOut || editsBefore !== editCount) {
+        get().refreshSoon();
         return;
       }
       const data = res.data!;
@@ -829,7 +873,7 @@ export const useStore = create<Store>((set, get) => {
     startPolling: () => {
       if (pollTimer) return;
       void get().refresh();
-      pollTimer = setInterval(() => void get().refresh(), 10_000);
+      pollTimer = setInterval(() => void get().refresh(), POLL_MS);
     },
     stopPolling: () => {
       if (pollTimer) clearInterval(pollTimer);
@@ -912,18 +956,21 @@ export const useStore = create<Store>((set, get) => {
       // Fully optimistic: reflect the change in the row immediately and do NOT
       // block on a full /api/state refresh (which sweeps + re-queries everything
       // and round-trips the DB — the source of the seconds-long lag when picking
-      // a game/bonus or assigning a player). The 10s poll reconciles; on failure
-      // we refresh to revert.
+      // a game/bonus or assigning a player). One re-read follows once the edits
+      // pause; on failure we refresh to revert.
       const players = get().players;
       set({
         deposits: get().deposits.map((d) =>
           d.deposit_id === depositId ? applyDepositPatch(d, patch, players) : d,
         ),
       });
+      editsOut++;
+      editCount++;
       const res = await api<{ deposit: Deposit; warning?: string }>(`/api/deposits/${depositId}`, {
         method: "PATCH",
         body: JSON.stringify(patch),
       });
+      editsOut--;
       if (!res.ok) {
         await get().refresh(); // revert the optimistic row to server truth
         return { ok: false, error: res.error };
@@ -939,6 +986,7 @@ export const useStore = create<Store>((set, get) => {
           ),
         });
       }
+      get().refreshSoon();
       return {
         ok: true,
         ...(saved ? { deposit: saved } : {}),
@@ -974,7 +1022,7 @@ export const useStore = create<Store>((set, get) => {
 
     reprocessDeposit: async (depositId) => {
       // Optimistic: flip the row to "pending" immediately so CS sees it become
-      // editable/approvable on click — not on the next 10s poll. mutate()
+      // editable/approvable on click — not on the next poll. mutate()
       // refreshes on success to reconcile with the server; on failure we refresh
       // to revert the row back to "failed".
       set({
@@ -1006,7 +1054,7 @@ export const useStore = create<Store>((set, get) => {
       });
       if (!res.ok) return { ok: false, error: res.error };
 
-      // Put the queued command into state now rather than waiting up to 10s for
+      // Put the queued command into state now rather than waiting for
       // the next poll — the button has to show "Crawling…" on the click that
       // caused it, or the user presses it again.
       const command = res.data?.command;
@@ -1091,7 +1139,7 @@ export const useStore = create<Store>((set, get) => {
       // /api/state here made one click cost ~14 queries, two write sweeps and
       // the entire player list — seconds of spinner for a claim the server
       // settles in under 10ms. The row is updated here, the POST confirms it,
-      // and the 10s poll reconciles anything this got wrong.
+      // and one re-read afterwards reconciles anything this got wrong.
       const targetIds = ids ?? (id !== undefined ? [id] : []);
       const me = get().me;
       const claimed = new Set(targetIds);
@@ -1122,20 +1170,23 @@ export const useStore = create<Store>((set, get) => {
         }
       }
 
+      editsOut++;
+      editCount++;
       const res = await api<{ changed: number; skipped: number }>(
         "/api/assignments",
         { method: "POST", body: JSON.stringify({ kind, id, ids, assign }) },
       );
+      editsOut--;
       if (!res.ok) {
         await get().refresh(); // the claim was refused — put the rows back
         return { ok: false, error: res.error };
       }
 
       // Rows the server wouldn't move (someone else holds them, or they're past
-      // the point of release) are now wrong on screen — that, and only that,
-      // is worth paying for a reconcile.
+      // the point of release) are now wrong on screen, so that is waited for.
       const skipped = res.data?.skipped ?? 0;
       if (skipped > 0) await get().refresh();
+      else get().refreshSoon();
 
       return {
         ok: true,

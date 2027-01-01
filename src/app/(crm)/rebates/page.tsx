@@ -359,6 +359,7 @@ export default function RebatesPage() {
       toast.error(res.error);
       return;
     }
+    useStore.getState().refreshSoon();
     const target = payTarget;
     setPayTarget(null);
     if (res.data.paid) {

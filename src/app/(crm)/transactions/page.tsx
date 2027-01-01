@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { isCreditIn } from "@/lib/credit-in";
-import { applyDepositPatch, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
+import { applyDepositPatch, POLL_MS, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
 import { bonusOn } from "@/lib/bonus-math";
 import { restoreDrafts } from "@/lib/sheet-rows";
 import {
@@ -787,7 +787,7 @@ export default function TransactionsPage() {
    * Deposits and withdrawals for the range on screen.
    *
    * /api/state sends a fixed slice — the newest 500 — because it is one payload
-   * polled every ten seconds by every open tab. At this house's volume that
+   * polled every minute by every open tab. At this house's volume that
    * reached back four days, so opening the month showed a fortnight of nothing
    * while the rows sat in the database. This asks for the period instead, and
    * carries the totals for the whole of it, not just the page.
@@ -855,17 +855,27 @@ export default function TransactionsPage() {
       });
     };
     full();
-    // The store polls /api/state every 10s; these rows no longer come from it,
+    // The store polls /api/state each minute; these rows no longer come from it,
     // so they need their own heartbeat or a colleague's entry never shows up.
     // The newest rows every beat, everything loaded every few minutes.
     let beat = 0;
+    const tick = () => {
+      if (!landed) full();
+      else void loadRangeRows(tab, "head", abort.signal);
+    };
     const timer = setInterval(() => {
       beat++;
-      if (!landed || beat % FULL_EVERY_BEATS === 0) full();
-      else void loadRangeRows(tab, "head", abort.signal);
-    }, 10_000);
+      if (beat % FULL_EVERY_BEATS === 0) full();
+      else tick();
+    }, POLL_MS);
+    // Coming back to the tab reads at once, as the store does.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") tick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
       abort.abort();
     };
   }, [tab, loadRangeRows, RANGE_SHEETS]);
@@ -4006,6 +4016,7 @@ export default function TransactionsPage() {
         } else {
           void reloadRows("withdrawal", { ids: [w.withdrawal_id] });
         }
+        useStore.getState().refreshSoon();
         return;
       }
 
@@ -4015,7 +4026,7 @@ export default function TransactionsPage() {
       /**
        * The store only updates its own newest-500 slice, and the sheet draws
        * the range fetch — so without this an edit showed up only on the next
-       * 10s poll. Guess on the range row now, take the server's row after.
+       * poll. Guess on the range row now, take the server's row after.
        */
       const updateDepositDraft = async (depositId: number, patch: DepositPatch) => {
         const match = (r: Deposit) => r.deposit_id === depositId;
@@ -4073,6 +4084,7 @@ export default function TransactionsPage() {
         if (!res.ok) toast.error(data?.error ?? "Could not change the deposit");
         else if (data?.warning) toast.warning(data.warning, { duration: 10_000 });
         void reloadRows("deposit", { ids: [dep.deposit_id] });
+        useStore.getState().refreshSoon();
         return;
       }
       if (colIndex === COL.deposit.member) {
@@ -4366,19 +4378,21 @@ export default function TransactionsPage() {
       setActing(true);
       let ok = 0;
       const errors: string[] = [];
-      for (const id of ids) {
-        const res = await fn(id);
-        if (res.ok) ok++;
-        else errors.push(res.error ?? "failed");
-      }
+      await useStore.getState().batch(async () => {
+        for (const id of ids) {
+          const res = await fn(id);
+          if (res.ok) ok++;
+          else errors.push(res.error ?? "failed");
+        }
+      });
       setActing(false);
       setSelectedIds([]);
       /**
        * Redraw the sheet now, rather than on its next heartbeat.
        *
-       * The rows come from /api/worksheet/rows, which polls every ten seconds;
-       * the store's own refresh does not touch them. Without this a deleted row
-       * sat on screen for up to ten seconds after the toast said it was gone,
+       * The rows come from /api/worksheet/rows, which polls once a
+       * minute; the store's own refresh does not touch them. Without this a
+       * deleted row sat on screen until the next poll after the toast said it was gone,
        * which reads as the action having failed.
        */
       await reloadRows(tab, { ids });

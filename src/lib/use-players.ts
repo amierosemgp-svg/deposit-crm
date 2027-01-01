@@ -32,7 +32,7 @@ export function useHydratePlayers(ids: (number | null | undefined)[]): void {
 /**
  * Keep the game balances of the players on screen loaded and current.
  *
- * Balances left the ten-second poll (see /api/game-credits). This re-reads them
+ * Balances left the shared poll (see /api/game-credits). This re-reads them
  * whenever that poll or a save lands, for these players only. Returns whether a
  * player's balance has arrived, so a screen can hold back "RM 0.00" until then.
  */

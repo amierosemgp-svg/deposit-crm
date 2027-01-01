@@ -66,7 +66,7 @@ let lastSweptAt = 0;
 /**
  * GET /api/state — the CRM's single scoped hydration endpoint.
  * Returns every collection the UI needs, filtered by the user's role scope.
- * The frontend polls this (10s) for live updates.
+ * The frontend polls this each minute, and re-reads it after a save or action.
  */
 export async function GET(request: Request) {
   try {

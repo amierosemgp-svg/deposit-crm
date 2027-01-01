@@ -1230,6 +1230,7 @@ export default function PlayersPage() {
         toast.error(data?.error ?? "Could not update the member");
         return;
       }
+      useStore.getState().refreshSoon();
       const saved = data.player;
       setPageRows((rows) =>
         rows.map((r) => (r.player_id === saved.player_id ? { ...r, ...saved } : r)),
