@@ -137,6 +137,35 @@ export async function walletDebitedByPull(txn: Txn, withdrawalId: number): Promi
 }
 
 /**
+ * The login a pull took its credit from: the row's own when it names one,
+ * otherwise what the pull recorded. Not the member's first login today — a
+ * second ID linked since goes first, and the refund would land on it.
+ */
+async function pulledLogin(txn: Txn, row: WithdrawalRow, player: PlayerRow): Promise<string> {
+  const explicit = row.game_username?.trim();
+  if (explicit) return explicit;
+  const login = sql<string | null>`coalesce(
+    nullif(${transactions.details}->>'game_username', ''),
+    nullif(${transactions.details}->'to'->>'login', '')
+  )`;
+  const [pull] = await txn
+    .select({ login })
+    .from(transactions)
+    .where(
+      and(
+        eq(transactions.reference_id, row.withdrawal_id),
+        eq(transactions.type, "credit_pull"),
+        eq(transactions.player_id, row.player_id),
+        sql`lower(${transactions.game_name}) = lower(${row.game_name})`,
+        sql`${login} is not null`,
+      ),
+    )
+    .orderBy(desc(transactions.transaction_id))
+    .limit(1);
+  return pull?.login || resolveGameLogin(player.game_accounts ?? null, row.game_name, null);
+}
+
+/**
  * Re-book a manual withdrawal whose row was corrected after the pull.
  *
  * The pull moved two things: the player's wallet down and the company's float
@@ -159,16 +188,16 @@ export async function rebookPulledWithdrawal(
 
   const walletDebited = await walletDebitedByPull(txn, before.withdrawal_id);
 
-  const beforeLogin = resolveGameLogin(
-    player.game_accounts ?? null,
-    before.game_name,
-    before.game_username,
-  );
-  const afterLogin = resolveGameLogin(
-    player.game_accounts ?? null,
-    after.game_name,
-    after.game_username,
-  );
+  const beforeLogin = await pulledLogin(txn, before, player);
+  // Untouched by the edit, the pull stays on the ID it came out of.
+  const sameWallet =
+    !before.game_username?.trim() &&
+    !after.game_username?.trim() &&
+    before.player_id === after.player_id &&
+    before.game_name.toLowerCase() === after.game_name.toLowerCase();
+  const afterLogin = sameWallet
+    ? beforeLogin
+    : resolveGameLogin(player.game_accounts ?? null, after.game_name, after.game_username);
 
   // Float: out with the old, in with the new, netted per game.
   const kiosk = new Map<string, { gameName: string; delta: number }>();
@@ -361,7 +390,7 @@ export async function reverseManualPull(
 
   const debited = await walletDebitedByPull(txn, row.withdrawal_id);
   if (debited > 0) {
-    const login = resolveGameLogin(player.game_accounts ?? null, row.game_name, row.game_username);
+    const login = await pulledLogin(txn, row, player);
     await adjustGameCredit(txn, {
       playerId: row.player_id,
       gameName: row.game_name,

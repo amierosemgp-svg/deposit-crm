@@ -179,6 +179,55 @@ export async function completeManualDeposit(
 }
 
 /**
+ * The login a booked deposit's credit is sitting on.
+ *
+ * The row's own login when it names one. Otherwise what the booking recorded,
+ * not the member's first login today: linking a second ID puts it first, so
+ * working it out again would take the credit back from an ID that never got
+ * it. Falls back to the member's first login only for a row whose booking
+ * left no login on record.
+ */
+async function bookedDepositLogin(
+  txn: Txn,
+  row: DepositRow,
+  gameName: string | null,
+): Promise<string> {
+  if (!row.player_id || !gameName) return "";
+  const explicit = row.selected_game_username?.trim();
+  if (explicit) return explicit;
+
+  const login = sql<string | null>`coalesce(
+    nullif(${transactions.details}->>'game_username', ''),
+    nullif(${transactions.details}->'to'->>'game_username', '')
+  )`;
+  const [booking] = await txn
+    .select({ login })
+    .from(transactions)
+    .where(
+      and(
+        eq(transactions.reference_id, row.deposit_id),
+        eq(transactions.type, "game_topup"),
+        // reference_id is shared by every kind of game_topup; the member and
+        // game keep another row's booking from answering for this one.
+        eq(transactions.player_id, row.player_id),
+        sql`lower(${transactions.game_name}) = lower(${gameName})`,
+        sql`(${transactions.details}->>'action' in ('manual_complete', 'rebooked_after_edit')
+          or ${transactions.details}->>'source' = 'bot')`,
+        sql`${login} is not null`,
+      ),
+    )
+    .orderBy(desc(transactions.transaction_id))
+    .limit(1);
+  if (booking?.login) return booking.login;
+
+  const [pl] = await txn
+    .select({ game_accounts: players.game_accounts })
+    .from(players)
+    .where(eq(players.player_id, row.player_id));
+  return resolveGameLogin(pl?.game_accounts ?? null, gameName, null);
+}
+
+/**
  * Whether a deposit has enough to be completed: a game to top up, or failing
  * that a bank account the money landed in (a bank-only row).
  */
@@ -288,8 +337,15 @@ export async function rebookCompletedDeposit(
 
   const beforeGame = before.selected_game ? await canonicalise(before.selected_game, txn) : null;
   const afterGame = after.selected_game ? await canonicalise(after.selected_game, txn) : null;
-  const beforeLogin = await loginOf(before);
-  const afterLogin = await loginOf(after);
+  const beforeLogin = await bookedDepositLogin(txn, before, beforeGame);
+  // An edit that touched neither the member, the game nor the login leaves the
+  // credit on the ID it is already on.
+  const sameWallet =
+    !before.selected_game_username?.trim() &&
+    !after.selected_game_username?.trim() &&
+    before.player_id === after.player_id &&
+    beforeGame?.toLowerCase() === afterGame?.toLowerCase();
+  const afterLogin = sameWallet ? beforeLogin : await loginOf(after);
 
   // Out with the old booking…
   addKiosk(before.company_entity_id, beforeGame, before.total_amount);
@@ -413,14 +469,7 @@ export async function reverseCompletedDeposit(
     (completion?.details as { balance_credited?: boolean } | undefined)?.balance_credited !== false;
 
   const gameName = row.selected_game ? await canonicalise(row.selected_game, txn) : null;
-  let login = "";
-  if (row.player_id && gameName) {
-    const [pl] = await txn
-      .select({ game_accounts: players.game_accounts })
-      .from(players)
-      .where(eq(players.player_id, row.player_id));
-    login = resolveGameLogin(pl?.game_accounts ?? null, gameName, row.selected_game_username);
-  }
+  const login = await bookedDepositLogin(txn, row, gameName);
 
   if (row.received_into_account_id !== null) {
     await moveBankBalance(txn, {

@@ -116,6 +116,8 @@ export async function POST(
         user_id: user.user_id,
         details: {
           requested: row.requested_amount,
+          // Which ID it came out of, for a later correction or delete.
+          game_username: login,
           balance_before: balance,
           // What left the wallet — `pulled` capped at the balance. A
           // correction or delete reads this to know what to give back (see

@@ -131,9 +131,11 @@ export async function POST(request: Request) {
       // Shared with the agent's completion handler so both debit and credit
       // the same rows the same way.
       let moved = amount;
+      // What the source wallet really lost. An undo gives back this, not `moved`.
+      let fromDebited = 0;
       if (skipBot) {
         try {
-          moved = await moveGameCredit(txn, {
+          ({ moved, debited: fromDebited } = await moveGameCredit(txn, {
             playerId: body.player_id,
             fromGame,
             fromLogin,
@@ -143,7 +145,7 @@ export async function POST(request: Request) {
             all: transferAll,
             allowWin: true,
             nowIso,
-          });
+          }));
         } catch (e) {
           if (e instanceof InsufficientCreditError) throw new AuthError(422, e.message);
           throw e;
@@ -229,6 +231,7 @@ export async function POST(request: Request) {
           // What we believed the source held when CS asked — context for the
           // figure the agent later reports, not an instruction.
           cached_from_balance: fromBalance,
+          ...(skipBot ? { from_debited: fromDebited } : {}),
         },
       });
 

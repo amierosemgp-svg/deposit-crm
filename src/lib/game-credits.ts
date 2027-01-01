@@ -68,7 +68,8 @@ export const CREDIT_CONFLICT_TARGET = [
  * Locks the source row, re-reads it (the cached figure the request was made
  * against may have moved), and writes back under the spelling already on file
  * so a case variant can't fork the balance the unique index forbids. Returns
- * what actually moved.
+ * what moved, and what the source wallet really lost — less than `moved` when
+ * part of it was a win the CRM had not seen.
  */
 export async function moveGameCredit(
   txn: {
@@ -93,7 +94,7 @@ export async function moveGameCredit(
     allowWin?: boolean;
     nowIso: string;
   },
-): Promise<number> {
+): Promise<{ moved: number; debited: number }> {
   const { playerId, fromGame, fromLogin, toGame, toLogin, nowIso } = input;
 
   const [fromCredit] = await txn
@@ -159,8 +160,12 @@ export async function moveGameCredit(
       },
     });
 
-  return moved;
+  return { moved, debited: cappedDebit(fromBalance, moved) };
 }
+
+/** What a wallet can give up of `amount`: never more than it holds, never below 0. */
+export const cappedDebit = (balance: number, amount: number): number =>
+  Math.max(0, +Math.min(balance, amount).toFixed(2));
 
 /** The source wallet can't cover the move. Callers map this to a 422. */
 export class InsufficientCreditError extends Error {}

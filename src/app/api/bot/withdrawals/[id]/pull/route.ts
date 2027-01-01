@@ -110,6 +110,10 @@ export async function POST(
         reference_id: row.withdrawal_id,
         details: {
           requested: row.requested_amount,
+          // Which ID it came out of and what that wallet really lost, for a
+          // later correction or delete (see walletDebitedByPull).
+          game_username: login,
+          wallet_debited: Math.max(0, Math.min(balance, pulled)),
           balance_before: balance,
           source: "bot",
         },

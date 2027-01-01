@@ -6,12 +6,8 @@ import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
 import { assertCsCanEdit } from "@/lib/cs-limits";
 import { assertNotArchived, jsonError } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
-import {
-  applyCreditRebook,
-  holdsGameLogin,
-  resolveGameLogin,
-  type CreditLeg,
-} from "@/lib/game-credits";
+import { holdsGameLogin, resolveGameLogin } from "@/lib/game-credits";
+import { rebookTransfer, transferDebited } from "@/lib/transfer-rebook";
 import { isCreditIn, sameGame } from "@/lib/credit-in";
 import { canonicalise } from "@/lib/game-name";
 import { InsufficientKioskCreditError } from "@/lib/kiosk-credit";
@@ -56,7 +52,7 @@ const patchSchema = z.object({
  *
  * A completed manual move has already booked, so an edit re-books under a
  * lock on the transfer row, in one transaction:
- *   - out with the old: the from-wallet gets the amount back, the to-wallet
+ *   - out with the old: the from-wallet gets back what it gave, the to-wallet
  *     gives it up, and the two kiosk floats swap back (from spends, to
  *     regains) — the exact reverse of POST;
  *   - in with the new: the same four legs the other way, on the new games,
@@ -225,30 +221,34 @@ export async function PATCH(
 
       const nowIso = new Date().toISOString();
       let negativeWallets: Array<{ game: string; login: string; balance: number }> = [];
+      let fromDebited: number | undefined;
       if (bookingChanged) {
-        const legs: CreditLeg[] = [];
-        if (wasBooked) {
-          const amt = row.transfer_amount;
-          const co = oldPlayer.company_entity_id;
-          const pid = oldPlayer.player_id;
-          legs.push(
-            { kind: "wallet", playerId: pid, gameName: oldFrom, login: oldFromLogin, delta: amt },
-            { kind: "wallet", playerId: pid, gameName: oldTo, login: oldToLogin, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: oldFrom, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: oldTo, delta: amt },
-          );
-        }
-        if (willBeBooked) {
-          const co = newPlayer.company_entity_id;
-          const pid = newPlayer.player_id;
-          legs.push(
-            { kind: "wallet", playerId: pid, gameName: newFrom, login: newFromLogin, delta: -newAmount },
-            { kind: "wallet", playerId: pid, gameName: newTo, login: newToLogin, delta: newAmount },
-            { kind: "kiosk", companyEntityId: co, gameName: newFrom, delta: newAmount },
-            { kind: "kiosk", companyEntityId: co, gameName: newTo, delta: -newAmount },
-          );
-        }
-        ({ negativeWallets } = await applyCreditRebook(txn, legs, nowIso));
+        ({ negativeWallets, fromDebited } = await rebookTransfer(txn, {
+          prev: wasBooked
+            ? {
+                playerId: oldPlayer.player_id,
+                companyEntityId: oldPlayer.company_entity_id,
+                from: oldFrom,
+                fromLogin: oldFromLogin,
+                to: oldTo,
+                toLogin: oldToLogin,
+                amount: row.transfer_amount,
+                debited: await transferDebited(txn, row),
+              }
+            : null,
+          next: willBeBooked
+            ? {
+                playerId: newPlayer.player_id,
+                companyEntityId: newPlayer.company_entity_id,
+                from: newFrom,
+                fromLogin: newFromLogin,
+                to: newTo,
+                toLogin: newToLogin,
+                amount: newAmount,
+              }
+            : null,
+          nowIso,
+        }));
       }
 
       const before = {
@@ -319,6 +319,7 @@ export async function PATCH(
           from: newFrom,
           to: newTo,
           rebooked: bookingChanged,
+          ...(fromDebited !== undefined ? { from_debited: fromDebited } : {}),
           before,
           after,
         },
@@ -447,19 +448,20 @@ export async function DELETE(
       let negativeWallets: Array<{ game: string; login: string; balance: number }> = [];
       const wasBooked = row.status === "completed";
       if (wasBooked) {
-        const amt = row.transfer_amount;
-        const co = player.company_entity_id;
-        const pid = player.player_id;
-        ({ negativeWallets } = await applyCreditRebook(
-          txn,
-          [
-            { kind: "wallet", playerId: pid, gameName: from, login: fromLogin, delta: amt },
-            { kind: "wallet", playerId: pid, gameName: to, login: toLogin, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: from, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: to, delta: amt },
-          ],
+        ({ negativeWallets } = await rebookTransfer(txn, {
+          prev: {
+            playerId: player.player_id,
+            companyEntityId: player.company_entity_id,
+            from,
+            fromLogin,
+            to,
+            toLogin,
+            amount: row.transfer_amount,
+            debited: await transferDebited(txn, row),
+          },
+          next: null,
           nowIso,
-        ));
+        }));
       }
 
       // A failed credit-in still marked as given — rows that failed before
