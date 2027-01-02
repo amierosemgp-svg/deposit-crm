@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { bankAccounts, entities, expenses, transactions } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { jsonError } from "@/lib/api-helpers";
+import { assertMayRemove, jsonError } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 import { InsufficientBankBalanceError, moveBankBalance } from "@/lib/bank-balance";
 import { EXPENSE_CATEGORIES } from "@/lib/types";
@@ -261,7 +261,8 @@ export async function PATCH(
 /**
  * DELETE /api/expenses/:id — remove a mistaken entry, and put the money back.
  *
- * Admins delete anything. Anyone else may undo one they recorded themselves:
+ * Admins delete anything, and a leader what their own CS recorded for their
+ * casinos. Anyone else may undo one they recorded themselves:
  * they can enter expenses, so leaving them unable to fix a mistyped one would
  * just mean an admin doing it later from a worse description.
  */
@@ -280,9 +281,11 @@ export async function DELETE(
         .from(expenses)
         .where(eq(expenses.expense_id, Number(id)));
       if (!row) return jsonError("Expense not found", 404);
-      if (row.recorded_by_user_id !== user.user_id) {
-        throw new AuthError(403, "Only the person who recorded it, or an admin, can remove it");
-      }
+      await assertMayRemove(
+        user,
+        row.recorded_by_user_id,
+        row.company_entity_id !== null && !!user.ownedEntityIds?.includes(row.company_entity_id),
+      );
     }
 
     // Deleting an expense that was paid from an account puts the money back,

@@ -18,6 +18,7 @@ customers: never commit it, a dump of it, or a screenshot.
 | `first-save.mjs` | a member code the page has never met saves once |
 | `players-list.mjs` | the roster and its search page past 200 |
 | `new-players.mjs` | the Daily and Sales reports count only the casino asked for, and only what the reader may see |
+| `leader-delete.mjs` | a leader deletes what their own CS recorded on Clear Bank, Expenses, Claims and Leader Transfer; another leader or desk can't, nor a leader an admin's row |
 | `recommend-rate.mjs` | the Recommend Bonus tab states the casino's own rate, or the house rate when it has none |
 | `menu.mjs` | on narrow screens the top bar opens the menu as a drawer and keeps every control in reach, for an admin and for CS. `E2E_SHOTS=<folder>` saves screenshots |
 
