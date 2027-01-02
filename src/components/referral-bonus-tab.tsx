@@ -123,10 +123,13 @@ export function ReferralBonusTab({ playerId }: { playerId: number }) {
     const res = await assignBonus(bonus.bonus_id, {
       game_name: game,
       skip_bot: skipBot,
+      expected_amount: bonus.bonus_amount,
     });
     setBusy(false);
     if (!res.ok) {
       toast.error(res.error ?? "Could not assign the bonus");
+      // The amount may have moved under an open tab, so show what it is now.
+      setVersion((v) => v + 1);
       return;
     }
     toast.success(

@@ -1,17 +1,27 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { entities, players, referralBonuses, settings } from "@/db/schema";
+import { entities, settings } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
 import { jsonError } from "@/lib/api-helpers";
 import { logActivity } from "@/lib/activity-log";
-import { bonusOn } from "@/lib/bonus-math";
-import { REFERRAL_PCT_BY_COMPANY_KEY, referralPercentage } from "@/lib/referral";
+import {
+  lockRecommendRate,
+  REFERRAL_PCT_BY_COMPANY_KEY,
+  referralPercentage,
+  repricePendingBonuses,
+} from "@/lib/referral";
 
 const schema = z.object({
   company_id: z.number().int().positive(),
   // null = no rate of its own: the casino pays the house rate.
-  pct: z.number().gt(0, "Rate must be above 0").max(100, "Rate can't exceed 100").nullable(),
+  // Two decimals, because that is what a bonus row can hold.
+  pct: z
+    .number()
+    .gt(0, "Rate must be above 0")
+    .max(100, "Rate can't exceed 100")
+    .refine((n) => Number(n.toFixed(2)) === n, "Rate can have 2 decimals at most")
+    .nullable(),
 });
 
 /**
@@ -45,6 +55,7 @@ export async function PUT(request: Request) {
 
     const id = String(company_id);
     const { before, after, moved } = await db.transaction(async (txn) => {
+      await lockRecommendRate(txn, company_id, "change");
       const before = await referralPercentage(txn, company_id);
       await txn
         .insert(settings)
@@ -57,32 +68,8 @@ export async function PUT(request: Request) {
           },
         });
       const after = await referralPercentage(txn, company_id);
-
-      const pending = await txn
-        .select({
-          bonus_id: referralBonuses.bonus_id,
-          deposit_amount: referralBonuses.deposit_amount,
-          bonus_percentage: referralBonuses.bonus_percentage,
-        })
-        .from(referralBonuses)
-        .where(
-          and(
-            eq(referralBonuses.status, "pending"),
-            inArray(
-              referralBonuses.downline_player_id,
-              txn.select({ id: players.player_id }).from(players).where(eq(players.company_entity_id, company_id)),
-            ),
-          ),
-        )
-        .for("update");
-      const stale = pending.filter((b) => b.bonus_percentage !== after);
-      for (const b of stale) {
-        await txn
-          .update(referralBonuses)
-          .set({ bonus_percentage: after, bonus_amount: bonusOn(b.deposit_amount, after) })
-          .where(eq(referralBonuses.bonus_id, b.bonus_id));
-      }
-      return { before, after, moved: stale.length };
+      const moved = await repricePendingBonuses(txn, company_id);
+      return { before, after, moved };
     });
 
     if (before !== after || moved) {

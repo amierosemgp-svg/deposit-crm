@@ -20,6 +20,8 @@ const bodySchema = z.object({
   // true = CS already moved the credit in the back-office themselves.
   // false = queue it for the agent.
   skip_bot: z.boolean().optional(),
+  // What CS saw. Refused if a rate change has moved it since.
+  expected_amount: z.number().optional(),
   note: z.string().max(500).optional(),
 });
 
@@ -51,7 +53,7 @@ export async function POST(
     const parsed = bodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return jsonError("Provide game_name");
     // By hand unless the agent is asked for — see ReferralBonusTab.
-    const { game_name, skip_bot = true, note } = parsed.data;
+    const { game_name, skip_bot = true, note, expected_amount } = parsed.data;
 
     const result = await db.transaction(async (txn) => {
       const [bonus] = await txn
@@ -62,6 +64,12 @@ export async function POST(
       if (!bonus) throw new AuthError(404, "Bonus not found");
       if (bonus.status !== "pending") {
         throw new AuthError(409, `Bonus is already ${bonus.status}`);
+      }
+      if (expected_amount !== undefined && expected_amount !== bonus.bonus_amount) {
+        throw new AuthError(
+          409,
+          `The rate changed: this bonus is now RM ${bonus.bonus_amount.toFixed(2)}, not RM ${expected_amount.toFixed(2)}. Nothing was assigned`,
+        );
       }
 
       const [upline] = await txn

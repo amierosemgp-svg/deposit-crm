@@ -326,9 +326,10 @@ function RecommendRateRow({ casino, saved }: { casino: Entity; saved: number | u
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ company_id: casino.entity_id, pct }),
-    });
-    const data = await res.json().catch(() => null);
+    }).catch(() => null);
+    const data = await res?.json().catch(() => null);
     setBusy(false);
+    if (!res) return void toast.error("Network error — check the rate and save again");
     if (!res.ok) return void toast.error(data?.error ?? "Could not save");
     toast.success(
       `${casino.name}: recommend bonus ${data.rate}%` +
@@ -344,7 +345,7 @@ function RecommendRateRow({ casino, saved }: { casino: Entity; saved: number | u
         type="number"
         min={0}
         max={100}
-        step="any"
+        step="0.01"
         className="h-8 w-24"
         placeholder={String(HOUSE_REFERRAL_PCT)}
         aria-label={`${casino.name}: recommend bonus %`}

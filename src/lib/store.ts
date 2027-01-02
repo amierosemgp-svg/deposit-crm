@@ -379,7 +379,7 @@ type Store = {
   /** Hand a pending referral bonus to the upline as game credit. */
   assignReferralBonus: (
     bonusId: number,
-    input: { game_name: string; skip_bot?: boolean; note?: string },
+    input: { game_name: string; skip_bot?: boolean; note?: string; expected_amount?: number },
   ) => Promise<MutationResult>;
   createPlayer: (input: {
     username: string;

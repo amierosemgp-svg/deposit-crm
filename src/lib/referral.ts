@@ -55,6 +55,64 @@ export async function referralPercentage(
 type Txn = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /**
+ * Hold a casino's recommend rate still until the transaction ends. Whoever
+ * prices a bonus shares it; changing the rate takes it alone. Without it, a
+ * bonus created while a leader saves could keep the old rate.
+ *
+ * Take it before locking a bonus row, so the two can't wait on each other.
+ */
+export async function lockRecommendRate(
+  txn: Txn,
+  companyEntityId: number,
+  mode: "read" | "change",
+): Promise<void> {
+  const key = sql`hashtext(${`recommend_rate:${companyEntityId}`})`;
+  await txn.execute(
+    mode === "change"
+      ? sql`select pg_advisory_xact_lock(${key})`
+      : sql`select pg_advisory_xact_lock_shared(${key})`,
+  );
+}
+
+/**
+ * Move a casino's pending bonuses to the rate it pays now, and say how many
+ * changed. One already assigned is never touched: its credit has moved. Call
+ * it holding lockRecommendRate. Pass a bonus id to reprice only that one.
+ */
+export async function repricePendingBonuses(
+  txn: Txn,
+  companyEntityId: number,
+  bonusId?: number,
+): Promise<number> {
+  const rate = await referralPercentage(txn, companyEntityId);
+  const pending = await txn
+    .select({ bonus_id: referralBonuses.bonus_id, deposit_amount: referralBonuses.deposit_amount })
+    .from(referralBonuses)
+    .where(
+      and(
+        eq(referralBonuses.status, "pending"),
+        ne(referralBonuses.bonus_percentage, rate),
+        bonusId === undefined ? undefined : eq(referralBonuses.bonus_id, bonusId),
+        inArray(
+          referralBonuses.downline_player_id,
+          txn
+            .select({ id: players.player_id })
+            .from(players)
+            .where(eq(players.company_entity_id, companyEntityId)),
+        ),
+      ),
+    )
+    .for("update");
+  for (const b of pending) {
+    await txn
+      .update(referralBonuses)
+      .set({ bonus_percentage: rate, bonus_amount: bonusOn(b.deposit_amount, rate) })
+      .where(eq(referralBonuses.bonus_id, b.bonus_id));
+  }
+  return pending.length;
+}
+
+/**
  * Bring a downline's referral bonus in line with the facts, whichever order
  * they arrived in.
  *
@@ -89,6 +147,7 @@ export async function syncReferralBonus(
     .from(players)
     .where(eq(players.player_id, downlinePlayerId));
   if (!player) return;
+  await lockRecommendRate(txn, player.company_entity_id, "read");
 
   const [existing] = await txn
     .select()
