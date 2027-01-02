@@ -7,6 +7,8 @@ import { assertNotArchived, jsonError } from "@/lib/api-helpers";
 import { checkWithdrawalMinimum } from "@/lib/withdrawal-limits";
 import { bookManualPayout, bookManualPull } from "@/lib/withdrawal-pull";
 import { POINTS_FORFEIT_BANK } from "@/lib/points-adjustment";
+import { withHolder } from "@/lib/payout-account";
+import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 
 const createSchema = z.object({
   player_id: z.number().int().positive(),
@@ -19,6 +21,8 @@ const createSchema = z.object({
   game_username: z.string().max(120).optional(),
   bank_name: z.string().optional(),
   bank_account_number: z.string().optional(),
+  // The name on that account. Saved to the member's accounts, not the row.
+  bank_account_holder: z.string().trim().max(120).optional(),
   // Which of OUR accounts pays it out. The bank_* fields above are the
   // player's; without this there is nothing to deduct when it is marked paid.
   paid_from_account_id: z.number().int().positive().optional(),
@@ -155,6 +159,33 @@ export async function POST(request: Request) {
      */
     const autoPull = skipBot && !withdrawAll && requested > 0;
 
+    /**
+     * The typed holder goes on the member's saved account — the row has nowhere
+     * to keep it. Last in the transaction, so the member's row isn't held while
+     * the kiosk and bank are booked; locked and re-read, so two rows saved
+     * together can't each write back a list missing the other's account.
+     */
+    let accountChanges: ReturnType<typeof diffFields> = [];
+    const saveHolder = async (txn: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
+      if (!body.bank_account_holder || forfeit) return;
+      const [held] = await txn
+        .select({ bank_accounts: players.bank_accounts })
+        .from(players)
+        .where(eq(players.player_id, player.player_id))
+        .for("update");
+      const next = withHolder(held?.bank_accounts, {
+        bank: body.bank_name,
+        number: body.bank_account_number,
+        holder: body.bank_account_holder,
+      });
+      if (!next) return;
+      await txn
+        .update(players)
+        .set({ bank_accounts: next })
+        .where(eq(players.player_id, player.player_id));
+      accountChanges = diffFields(held, { bank_accounts: next });
+    };
+
     const { created, pulled } = await db.transaction(async (txn) => {
       const [row] = await txn
         .insert(withdrawals)
@@ -196,7 +227,10 @@ export async function POST(request: Request) {
         },
       });
 
-      if (!autoPull) return { created: row, pulled: false };
+      if (!autoPull) {
+        await saveHolder(txn);
+        return { created: row, pulled: false };
+      }
       const done = await bookManualPull(txn, {
         row,
         player,
@@ -212,8 +246,23 @@ export async function POST(request: Request) {
         userId: user.user_id,
         nowIso,
       });
+      await saveHolder(txn);
       return { created: settled, pulled: true };
     });
+
+    if (accountChanges.length) {
+      await logActivity({
+        category: "player",
+        action: "player.updated",
+        summary: `Player "${player.username}" (${player.full_name}) — ${describeChanges(accountChanges)}`,
+        actor: user,
+        companyEntityId: player.company_entity_id,
+        targetType: "player",
+        targetId: player.player_id,
+        targetLabel: player.username,
+        changes: accountChanges,
+      });
+    }
 
     return Response.json(
       {
