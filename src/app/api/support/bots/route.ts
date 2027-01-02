@@ -9,18 +9,14 @@ import { myt, scrub, support } from "@/lib/support-api";
  * the waiting jobs are the casino's own.
  */
 export async function GET(request: Request) {
-  return support(request, async ({ casinoId, keyCasinoId, q }) => {
+  return support(request, async ({ casinoId, q }) => {
     const mine = casinoId ? sql`and casino_id = ${casinoId}` : sql``;
     const errors = await q(sql`
       select e.bot_id, e.event, e.level::text as level, e.message, e.context,
              ${myt(sql`e.created_at`)} as at
         from (select * from bot_events order by event_id desc limit 20000) e
        where e.level::text in ('warn', 'error')
-         ${
-           // An event names no casino unless its context does. A one-casino key
-           // gets only the ones known to be its own.
-           keyCasinoId || casinoId ? sql`and e.context->>'entity_id' = ${String(casinoId)}` : sql``
-         }
+         ${casinoId ? sql`and e.company_entity_id = ${casinoId}` : sql``}
        order by e.event_id desc limit 50`);
     const bots = await q(sql`
         select b.bot_id, b.last_heartbeat_at > now() - interval '90 seconds' as online,

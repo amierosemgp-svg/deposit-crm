@@ -1901,6 +1901,9 @@ export const botHealth = pgTable("bot_health", {
 export const botEvents = pgTable("bot_events", {
   event_id: serial("event_id").primaryKey(),
   bot_id: varchar("bot_id", { length: 80 }).notNull(),
+  // The casino of the key that posted it, never what the agent says. Null =
+  // not known, so only an unrestricted reader is shown it.
+  company_entity_id: integer("company_entity_id").references(() => entities.entity_id),
   level: botEventLevelEnum("level").notNull().default("info"),
   // Short machine-readable tag, e.g. "transfer.claimed", "login.failed".
   event: varchar("event", { length: 80 }).notNull(),
@@ -1920,7 +1923,7 @@ export const botEvents = pgTable("bot_events", {
   created_at: timestamp("created_at", { withTimezone: true, mode: "string" })
     .notNull()
     .defaultNow(),
-});
+}, (t) => [index("bot_events_casino_idx").on(t.company_entity_id, t.event_id)]);
 
 /**
  * On-demand work the CRM has asked the agent to do — a queue of one-off jobs,

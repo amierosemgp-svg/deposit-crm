@@ -8,18 +8,21 @@ const LEVELS = ["debug", "info", "warn", "error"] as const;
 
 /**
  * GET /api/bot-events?since_id=&level=&bot_id=&limit= — the bot's live feed,
- * for logged-in CRM users.
+ * for logged-in CRM users: the casinos they may see, and no event without one.
  *
  * Separate from /api/state so the feed can be tailed quickly with `since_id`
  * without dragging the whole application state along with it.
  */
 export async function GET(request: Request) {
   try {
-    await requireUser();
+    const user = await requireUser();
 
     const url = new URL(request.url);
     const limit = Math.min(Number(url.searchParams.get("limit") ?? 100), 300);
     const filters: SQL[] = [];
+    if (user.companyIds !== null) {
+      filters.push(inArray(botEvents.company_entity_id, user.companyIds));
+    }
 
     const botId = url.searchParams.get("bot_id");
     if (botId) filters.push(eq(botEvents.bot_id, botId));

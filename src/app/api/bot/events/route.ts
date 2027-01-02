@@ -77,6 +77,7 @@ export async function POST(request: Request) {
     .values(
       incoming.map((e) => ({
         bot_id: e.bot_id ?? botId,
+        company_entity_id: auth.companyId,
         level: e.level ?? ("info" as const),
         event: e.event,
         message: e.message,
@@ -102,6 +103,7 @@ export async function POST(request: Request) {
  *
  * Read the feed back. `since_id` returns only events newer than that id, which
  * is how a live view tails the feed without re-reading what it already has.
+ * A key tied to a casino reads only what that casino's keys posted.
  */
 export async function GET(request: Request) {
   const auth = await requireBotKey(request);
@@ -110,6 +112,9 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const limit = Math.min(Number(url.searchParams.get("limit") ?? 100), 500);
   const filters: SQL[] = [];
+  if (auth.companyId !== null) {
+    filters.push(eq(botEvents.company_entity_id, auth.companyId));
+  }
 
   const botId = url.searchParams.get("bot_id");
   if (botId) filters.push(eq(botEvents.bot_id, botId));

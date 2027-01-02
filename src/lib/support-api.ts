@@ -30,8 +30,6 @@ export type SupportContext = {
   sp: URLSearchParams;
   /** The casino to read: the key's own, or ?casino_id=. Null = every casino. */
   casinoId: number | null;
-  /** The casino the key is tied to. Null = the key sees every casino. */
-  keyCasinoId: number | null;
   q: Query;
 };
 
@@ -66,7 +64,6 @@ export async function support(
         return handler({
           sp,
           casinoId: auth.companyId ?? asked,
-          keyCasinoId: auth.companyId,
           q,
         });
       },

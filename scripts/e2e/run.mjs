@@ -53,6 +53,8 @@ const run = (label, file, ...args) =>
 let passed = false;
 try {
   execFileSync("createdb", ["-T", template, name]);
+  // Newer than the copy. Safe to run again once the copy has it.
+  execFileSync("psql", ["-q", "-v", "ON_ERROR_STOP=1", "-d", url, "-f", "drizzle/2027-01-02-bot-events-casino.sql"]);
   const db = new pg.Client({ connectionString: url });
   await db.connect();
   // Casinos with a bank, two stocked kiosks, a CS of their own, and members in two games.
@@ -99,7 +101,7 @@ try {
   ];
   const results = await Promise.all([
     lane(["second ID", "second-id.mjs", ids.id], ["transfers", "transfers.mjs", ids.id], ["players list", "players-list.mjs", ids.id]),
-    lane(["menu and top bar on small screens", "menu.mjs", ids.id, ids.cs], ["new players in reports", "new-players.mjs", ids.id], ["casinos outside the reader's scope", "casino-scope.mjs"], ["recommend bonus rate", "recommend-rate.mjs", ids.id]),
+    lane(["menu and top bar on small screens", "menu.mjs", ids.id, ids.cs], ["new players in reports", "new-players.mjs", ids.id], ["casinos outside the reader's scope", "casino-scope.mjs"], ["recommend bonus rate", "recommend-rate.mjs", ids.id], ["bot feed by casino", "bot-feed.mjs"]),
     lane(...sheets(cash, "Deposit,Withdrawal")),
     lane(...sheets(credit, "Free Credit,Game Transfer"), ["first save", "first-save.mjs", credit.id]),
     lane(...sheets(desk, "Clear Bank,Leader Transfer,Expenses,Claims")),
