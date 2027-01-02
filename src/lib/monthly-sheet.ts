@@ -11,8 +11,7 @@
  *
  * Read-only and computed. Rows the CRM has no data for (Ocean Gopay, the Ps/Pw
  * adjustments) are kept with a dash so the rows still line up with the sheet.
- * The only inputs are per company, set by the super admin: costing % and the
- * upline company.
+ * The only input is a casino's own costing %, set by the super admin.
  *
  * How a figure is built, per casino and game, for the calendar month (MYT):
  *
@@ -25,7 +24,11 @@
  * Checked against September 2026 at Ocean King: Bonus pussy at Ocean is
  * RM 6,771.50 on both, and Scr888 (= the CRM's 918Kiss) is within RM 450.
  *
- * Leader bonus, per company per month (12 Nov 2026 meeting, Arius 2 Dec):
+ * Costing comes off credit game by game, at the rates on his Excel
+ * (GAME_COSTING_PCT). A casino with its own rate uses that for every game.
+ *
+ * Leader bonus, per company per month (12 Nov 2026 meeting, Arius 2 Dec).
+ * Hidden until the owner confirms the rules, see LEADER_BONUS_READY:
  *
  *   incentive     12.5% of the month's sales; 15% once the last three months'
  *                 sales (this one included) reach RM 900k
@@ -125,7 +128,25 @@ export const COST_ROWS: { label: string; categories: string[] | null; salaries?:
   { label: "List", categories: null },
 ];
 
+/**
+ * Costing % per CRM game, from the owner's Excel, and the rate for the rest.
+ * His "Scr888" at 20% is the CRM's 918Kiss; his "Scr2", the CRM's Scr888, is
+ * an ordinary 16%. Checked on Ocean King's September 2026 credit: RM 66,279.60
+ * against his 66,279.59.
+ */
+export const GAME_COSTING_PCT: Record<string, number> = {
+  "918Kiss": 20,
+  Pussy888: 16.5,
+  Ace333: 15,
+};
 export const DEFAULT_COSTING_PCT = 16;
+
+/**
+ * Off until the owner answers: RM 180k per casino or per leader, each
+ * shareholder's share, and whether every level up takes the same 0.8%. While
+ * off, the sheet ends at NETT and the API sends none of the bonus inputs.
+ */
+export const LEADER_BONUS_READY: boolean = false;
 
 /** Leader incentive: 12.5% of sales, 15% from RM 900k over three months. */
 export const INCENTIVE_BASE = 0.125;
@@ -178,17 +199,28 @@ export type GameFigures = {
  */
 export type CompanyTotals = {
   credit: number; // slot credit, 4D excluded
+  costing: number; // costing on that credit (costingOf)
   given: number; // slot bonus, 4D excluded (positive)
   fourDCredit: number;
   fourDWin: number;
   bankCharge: number; // positive
   costs: number; // every other expense category + salaries (positive)
-  costingPct: number;
 };
+
+const creditOf = (f: GameFigures) => f.deposits + f.bonus + f.moved - f.withdrawals;
+
+/** Costing on a casino's slot credit: its own rate, or each game's. */
+export function costingOf(games: Record<string, GameFigures>, ownPct: number | null): number {
+  return sum(
+    Object.entries(games)
+      .filter(([game]) => game !== FOUR_D_GAME)
+      .map(([game, f]) => creditOf(f) * ((ownPct ?? GAME_COSTING_PCT[game] ?? DEFAULT_COSTING_PCT) / 100)),
+  );
+}
 
 /** NETT profit, exactly as the sheet's last line builds it. */
 export function nettOf(t: CompanyTotals): number {
-  const afterCosting = t.credit - t.credit * (t.costingPct / 100);
+  const afterCosting = t.credit - t.costing;
   const fourD = t.fourDCredit - t.fourDWin;
   const fourDNett = fourD - fourD * FOUR_D_SHARE;
   return round2(afterCosting - t.given - t.bankCharge + fourDNett - t.costs);
@@ -224,8 +256,8 @@ export type MonthlySheetData = {
   casinos: {
     entity_id: number;
     name: string;
-    costing_pct: number;
-    upline_entity_id: number | null;
+    /** The casino's own rate; null = the house rate per game. */
+    costing_pct: number | null;
   }[];
   /** casino id → game → figures. "" is money with no game named. */
   games: Record<number, Record<string, GameFigures>>;
@@ -233,9 +265,10 @@ export type MonthlySheetData = {
   expenses: Record<number, Record<string, number>>;
   /** casino id → paid salaries for the month (positive). */
   salaries: Record<number, number>;
+  // The rest feeds the leader bonus, and is empty while that is off.
   /** casino id → sales (deposits − withdrawals) over this month and the two before. */
   sales3m: Record<number, number>;
-  /** Every company, for the upline picker and upline commission. */
+  /** Every company the reader may see, for upline commission. */
   line: LineCompany[];
   /** Who splits the profit: the leader's people, then the partners. */
   shareholders: string[];
@@ -252,6 +285,8 @@ export type Line = {
   kind?: "total" | "grand" | "extra";
   /** Hover text on the label. */
   note?: string;
+  /** A short warning under a casino's figure; null = nothing to say. */
+  warn?: (string | null)[];
 };
 
 export type Section = { title: string; lines: Line[] };
@@ -282,8 +317,7 @@ export function buildSheet(data: MonthlySheetData): Section[] {
     label: r.label,
     cells: per((id) =>
       sum(r.games.map((g) => {
-        const f = fig(id, g);
-        return f.deposits + f.bonus + f.moved - f.withdrawals;
+        return creditOf(fig(id, g));
       })),
     ),
     kind: r.extra ? "extra" : undefined,
@@ -321,11 +355,23 @@ export function buildSheet(data: MonthlySheetData): Section[] {
     cells: per((_, i) => totalCredit.cells![i] + col(bonusLines, i) + col(adjLines, i)),
     kind: "total",
   };
-  const costingPct = data.casinos.map((c) => c.costing_pct);
+  const houseRates =
+    Object.entries(GAME_COSTING_PCT).map(([g, pct]) => `${g} ${pct}%`).join(", ") +
+    `, other games ${DEFAULT_COSTING_PCT}%`;
   const costing: Line = {
     label: "Costing",
-    cells: per((_, i) => -totalCredit.cells![i] * (costingPct[i] / 100)),
-    note: "Total credit (row 19) × the company's costing %. Set it under Company settings.",
+    cells: per((id, i) => -costingOf(data.games[id] ?? {}, data.casinos[i].costing_pct)),
+    note: `Each game's credit × its rate: ${houseRates}. A casino with its own rate uses that for every game.`,
+  };
+  const costingPct: Line = {
+    label: "Costing %",
+    cells: per((_, i) => {
+      const credit = totalCredit.cells![i];
+      return data.casinos[i].costing_pct ?? (credit ? (-costing.cells![i] / credit) * 100 : 0);
+    }),
+    total: null,
+    format: "pct",
+    note: "The casino's own rate, or what its games come to together. Set a casino's own rate under Costing.",
   };
   const afterCosting: Line = {
     label: "After costing",
@@ -334,7 +380,8 @@ export function buildSheet(data: MonthlySheetData): Section[] {
   };
 
   // 4D block, as the sheet does it: share and profit on credit less wins.
-  const dCredit = per((id) => fig(id, FOUR_D_GAME).deposits);
+  // Credit moved in from other games counts: the other game already lost it.
+  const dCredit = per((id) => fig(id, FOUR_D_GAME).deposits + fig(id, FOUR_D_GAME).moved);
   const dWin = per((id) => fig(id, FOUR_D_GAME).withdrawals);
   const dShare = per((_, i) => (dCredit[i] - dWin[i]) * FOUR_D_SHARE);
   const dNett = per((_, i) => dCredit[i] - dWin[i] - dShare[i]);
@@ -368,6 +415,10 @@ export function buildSheet(data: MonthlySheetData): Section[] {
     label: "NETT Profit",
     cells: per((_, i) => earned.cells![i] + col(costLines, i)),
     kind: "grand",
+    // Without its salaries a casino's NETT reads too high.
+    warn: ids.map((id) =>
+      data.games[id] && !data.salaries[id] && !data.expenses[id]?.salary ? "no salary recorded" : null,
+    ),
   };
 
   return [
@@ -378,14 +429,14 @@ export function buildSheet(data: MonthlySheetData): Section[] {
         ...bonusLines,
         ...adjLines,
         subtotal,
-        { label: "Costing %", cells: costingPct, total: null, format: "pct" },
+        costingPct,
         costing,
         afterCosting,
       ],
     },
     { title: "4D", lines: [...fourD, earned] },
     { title: "Costs", lines: [...costLines, nett] },
-    { title: "Leader bonus", lines: leaderBonus(data, nett.cells!) },
+    ...(LEADER_BONUS_READY ? [{ title: "Leader bonus", lines: leaderBonus(data, nett.cells!) }] : []),
   ];
 }
 

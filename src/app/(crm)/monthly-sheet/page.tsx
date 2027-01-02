@@ -25,6 +25,8 @@ import {
 import { useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import {
+  DEFAULT_COSTING_PCT,
+  GAME_COSTING_PCT,
   buildSheet,
   round2,
   sum,
@@ -62,11 +64,10 @@ function Num({ value, format = "money" }: { value: number | null; format?: Line[
 }
 
 /**
- * Costing % and upline for the leader's casinos. The only inputs this page
- * has; everything else is computed. Saves each changed casino through
- * PATCH /api/entities/:id, which checks the line for loops.
+ * Each casino's own costing %, the only input this page has: empty means the
+ * house rate per game. Everything else is computed.
  */
-function CompanySettings({
+function CostingSettings({
   data,
   open,
   onClose,
@@ -78,43 +79,31 @@ function CompanySettings({
   onSaved: () => void;
 }) {
   const [draft, setDraft] = useState(() =>
-    data.casinos.map((c) => ({
-      id: c.entity_id,
-      name: c.name,
-      costing: String(c.costing_pct),
-      upline: c.upline_entity_id === null ? "none" : String(c.upline_entity_id),
-    })),
+    data.casinos.map((c) => ({ id: c.entity_id, name: c.name, costing: String(c.costing_pct ?? "") })),
   );
   const [saving, setSaving] = useState(false);
-  const companies = [...data.line].sort((a, b) => a.name.localeCompare(b.name));
-  const nameOf = (v: string) =>
-    v === "none" ? "No upline" : (companies.find((c) => String(c.entity_id) === v)?.name ?? v);
 
   async function save() {
     setSaving(true);
     try {
       for (const d of draft) {
         const was = data.casinos.find((c) => c.entity_id === d.id)!;
-        const costing = Number(d.costing);
-        const upline = d.upline === "none" ? null : Number(d.upline);
-        const patch: Record<string, unknown> = {};
-        if (!Number.isFinite(costing) || costing < 0 || costing > 100) {
+        const costing = d.costing.trim() === "" ? null : Number(d.costing);
+        if (costing !== null && !(costing >= 0 && costing <= 100)) {
           throw new Error(`${d.name}: costing must be 0–100`);
         }
-        if (costing !== was.costing_pct) patch.costing_pct = costing;
-        if (upline !== was.upline_entity_id) patch.upline_entity_id = upline;
-        if (!Object.keys(patch).length) continue;
-        const res = await fetch(`/api/entities/${d.id}`, {
+        if (costing === was.costing_pct) continue;
+        const res = await fetch("/api/reports/monthly-sheet", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patch),
+          body: JSON.stringify({ casino_id: d.id, costing_pct: costing }),
         });
         if (!res.ok) {
           const body = await res.json().catch(() => null);
           throw new Error(`${d.name}: ${body?.error ?? "could not save"}`);
         }
       }
-      toast.success("Company settings saved");
+      toast.success("Costing saved");
       onSaved();
       onClose();
     } catch (e) {
@@ -126,49 +115,30 @@ function CompanySettings({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-xl">
-        <DialogTitle>Company settings · {data.leader.name}</DialogTitle>
+      <DialogContent className="max-w-md">
+        <DialogTitle>Costing · {data.leader.name}</DialogTitle>
         <p className="text-sm text-muted-foreground">
-          Costing % comes off each company&apos;s total credit (default 16). The upline is the
-          company this one branched out of; every company above it takes 0.8% of its NETT.
+          Leave empty to use the rate of each game:{" "}
+          {Object.entries(GAME_COSTING_PCT).map(([g, pct]) => `${g} ${pct}%, `)}
+          other games {DEFAULT_COSTING_PCT}%. A rate here applies to every game at that casino, and
+          to past months too.
         </p>
         <div className="space-y-3">
           {draft.map((d, i) => (
-            <div key={d.id} className="grid grid-cols-[1fr_6rem_14rem] items-center gap-3">
+            <div key={d.id} className="grid grid-cols-[1fr_8rem] items-center gap-3">
               <span className="truncate text-sm font-medium">{d.name}</span>
               <Input
                 type="number"
                 step="0.5"
                 min={0}
                 max={100}
+                placeholder="By game"
                 value={d.costing}
                 aria-label={`${d.name} costing %`}
                 onChange={(e) =>
                   setDraft((xs) => xs.map((x, j) => (j === i ? { ...x, costing: e.target.value } : x)))
                 }
               />
-              <Select
-                value={d.upline}
-                onValueChange={(v) =>
-                  v && setDraft((xs) => xs.map((x, j) => (j === i ? { ...x, upline: v } : x)))
-                }
-              >
-                <SelectTrigger className="cursor-pointer">
-                  <SelectValue>{nameOf(d.upline)}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none" className="cursor-pointer">
-                    No upline
-                  </SelectItem>
-                  {companies
-                    .filter((c) => c.entity_id !== d.id)
-                    .map((c) => (
-                      <SelectItem key={c.entity_id} value={String(c.entity_id)} className="cursor-pointer">
-                        {c.name}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
             </div>
           ))}
         </div>
@@ -261,8 +231,7 @@ export default function MonthlySheetPage() {
           The close sheet, filled from the CRM in the same rows and order. Where a cell differs
           from the kiosk sheet, that game at that casino doesn&apos;t tally. Credit = deposits +
           bonus + free credit − withdrawals; the bonus rows take the bonus back out. A dash is a
-          row the CRM keeps nothing for. Leader bonus at the bottom: incentive, upline 0.8%, and
-          the profit share. Hover a row name for how it is worked out.
+          row the CRM keeps nothing for. Hover a row name for how it is worked out.
         </p>
       </div>
 
@@ -350,13 +319,13 @@ export default function MonthlySheetPage() {
             onClick={() => setSettingsOpen(true)}
           >
             <Settings2 className="mr-2 size-4" />
-            Company settings
+            Costing
           </Button>
         )}
       </Card>
 
       {data && settingsOpen && (
-        <CompanySettings
+        <CostingSettings
           data={data}
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
@@ -424,6 +393,11 @@ export default function MonthlySheetPage() {
                       {casinos.map((c, i) => (
                         <td key={c.entity_id} className="px-3 py-1.5 text-right">
                           <Num value={l.cells ? l.cells[i] : null} format={l.format} />
+                          {l.warn?.[i] && (
+                            <div className="text-xs font-normal text-amber-700 dark:text-amber-400">
+                              {l.warn[i]}
+                            </div>
+                          )}
                         </td>
                       ))}
                       <td className="px-3 py-1.5 text-right font-medium">
