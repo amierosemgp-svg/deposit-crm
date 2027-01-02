@@ -20,6 +20,7 @@ customers: never commit it, a dump of it, or a screenshot.
 | `new-players.mjs` | the Daily and Sales reports count only the casino asked for, and only what the reader may see |
 | `casino-scope.mjs` | a casino outside the reader's scope, asked for by id, gives nothing: admin, leader and CS, on every report and list that takes one. A past leader sees only their days |
 | `admin-scope.mjs` | a super admin is refused on the other main company's keys, limits, expenses, claims, bonus plans, lead lists, devices and staff, and can do all of it on their own. "All casinos" on the kill switch stops their group only. Runs last, alone: it signs out a whole group |
+| `leader-delete.mjs` | a leader deletes what their own CS recorded on Clear Bank, Expenses, Claims and Leader Transfer; another leader or desk can't, nor a leader an admin's row |
 | `recommend-rate.mjs` | the Recommend Bonus tab states the casino's own rate, or the house rate when it has none |
 | `menu.mjs` | on narrow screens the top bar opens the menu as a drawer and keeps every control in reach, for an admin and for CS. `E2E_SHOTS=<folder>` saves screenshots |
 

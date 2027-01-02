@@ -10,6 +10,7 @@ import {
   inBusinessDays,
   RB_AT,
   DEPOSIT_COUNTS,
+  everLedBy,
   parseReportParams,
   scopeByEntityAsOf,
   scopeByPlayerAsOf,
@@ -42,7 +43,8 @@ export async function GET(request: Request) {
     // rows, about a minute; bounded, it takes milliseconds.
     const dw: SQL[] = [
       ...scopeDepositsAsOf(user, sql`d.deposit_date`),
-      DEPOSIT_COUNTS,
+      ...everLedBy(user, sql`d.company_entity_id`),
+      sql`d.status <> 'failed'`,
       ...inBusinessDays(sql`d.deposit_date`, p.from, p.to),
     ];
     if (p.companyId !== null) dw.push(sql`d.company_entity_id = ${p.companyId}`);
@@ -90,23 +92,36 @@ export async function GET(request: Request) {
      * belongs to on the sheet.
      */
     const byDay = new URL(request.url).searchParams.get("group") === "day";
-    // New players means finding every member's first deposit ever — a pass
-    // over the whole deposits table. The dashboard has no use for it and
-    // asks with ?np=0 to skip it.
+    // New players means looking up, for every member who deposited, whether
+    // they ever had before. The dashboard has no use for it and asks with
+    // ?np=0 to skip it.
     const withNp = new URL(request.url).searchParams.get("np") !== "0";
     const key = (companyColumn: SQL, dateColumn: SQL) =>
       byDay ? sql`${businessDay(dateColumn)}::text` : sql`${companyColumn}::text`;
 
     const res = await db.execute(sql`
-      WITH dep AS (
+      -- Each member's deposits per row of the report, read once and only from
+      -- the casinos this reader may see; the deposit totals, AP and NP all come
+      -- from it. Points-only deposits stay out of the totals (n) but still
+      -- count as a member's first. The + 0 keeps the planner off the
+      -- player/date index, which walks the whole table to group by member.
+      WITH pd AS MATERIALIZED (
         SELECT ${key(sql`d.company_entity_id`, sql`d.deposit_date`)} AS k,
-               coalesce(sum(d.deposit_amount), 0)::float8   AS deposits,
-               coalesce(sum(d.bonus_amount), 0)::float8     AS bonus,
-               count(*)::int                                AS deposit_count,
-               count(DISTINCT d.player_id)::int             AS ap
+               d.player_id + 0                                        AS player_id,
+               sum(d.deposit_amount) FILTER (WHERE ${DEPOSIT_COUNTS}) AS deposits,
+               sum(d.bonus_amount) FILTER (WHERE ${DEPOSIT_COUNTS})   AS bonus,
+               count(*) FILTER (WHERE ${DEPOSIT_COUNTS})              AS n,
+               min(d.deposit_date)                                    AS first_at
           FROM deposits d
-          LEFT JOIN players pl ON pl.player_id = d.player_id
          WHERE ${all(dw)} AND d.company_entity_id IS NOT NULL
+         GROUP BY 1, 2
+      ), dep AS (
+        SELECT k,
+               coalesce(sum(deposits), 0)::float8  AS deposits,
+               coalesce(sum(bonus), 0)::float8     AS bonus,
+               sum(n)::int                         AS deposit_count,
+               count(player_id)::int               AS ap
+          FROM pd WHERE n > 0
          GROUP BY 1
       ), wdr AS (
         SELECT ${key(sql`pl.company_entity_id`, sql`wd.created_at`)} AS k,
@@ -136,37 +151,25 @@ export async function GET(request: Request) {
         -- New in the period: members whose first deposit ever falls inside it.
         -- By day, a member is new on the day they first deposited, so the days
         -- sum back to the company's figure with nobody counted twice.
-        SELECT ${
-          byDay
-            ? sql`f.first_day::text`
-            : sql`f.company_entity_id::text`
-        } AS k, count(*)::int AS np FROM (
-          SELECT DISTINCT ON (d.player_id)
-                 d.player_id, d.company_entity_id, d.deposit_date,
-                 ${businessDay(sql`d.deposit_date`)} AS first_day
-            FROM deposits d
-           WHERE ${all([
-             sql`d.status <> 'failed'`,
-             sql`d.player_id IS NOT NULL`,
-             // A member belongs to one casino, so this can narrow the rows read.
-             ...(p.companyId !== null ? [sql`d.company_entity_id = ${p.companyId}`] : []),
-             ...inBusinessDays(sql`d.deposit_date`, p.from ?? null, p.to ?? null),
-           ])}
-           ORDER BY d.player_id, d.deposit_date
+        SELECT f.k, count(*)::int AS np FROM (
+          SELECT DISTINCT ON (player_id) player_id, k, first_at
+            FROM pd WHERE player_id IS NOT NULL
+           ORDER BY player_id, first_at
         ) f
-         -- Their first in the window is their first ever when nothing came
-         -- before it — read over the window's rows, not the whole table.
-         WHERE ${all(scopeDepositsAsOf(user, sql`f.deposit_date`, "f"))} AND ${
-           p.from
+         -- Nothing before it at any casino, seen by this reader or not. With
+         -- one casino picked, only deposits before the period rule a member out.
+         WHERE ${
+           p.companyId === null || p.from
              ? sql`NOT EXISTS (
                  SELECT 1 FROM deposits d
                   WHERE d.player_id = f.player_id AND d.status <> 'failed'
-                    AND d.deposit_date < (${p.from}::date::timestamp AT TIME ZONE ${BUSINESS_TZ}))`
+                    AND d.deposit_date < ${
+                      p.companyId === null
+                        ? sql`f.first_at`
+                        : sql`(${p.from}::date::timestamp AT TIME ZONE ${BUSINESS_TZ})`
+                    })`
              : sql`true`
          }
-           AND (${p.from ?? null}::date IS NULL OR f.first_day >= ${p.from ?? null}::date)
-           AND (${p.to ?? null}::date IS NULL OR f.first_day <= ${p.to ?? null}::date)
-           AND f.company_entity_id IS NOT NULL
          GROUP BY 1
 `
             : sql`SELECT NULL::text AS k, 0 AS np WHERE false`
@@ -194,7 +197,8 @@ export async function GET(request: Request) {
              coalesce(rec.recommend, 0)              AS recommend,
              coalesce(dep.deposits, 0) - coalesce(wdr.withdrawals, 0)
                - coalesce(dep.bonus, 0) - coalesce(rec.recommend, 0)
-               - coalesce(fc.free_credit, 0)           AS sales
+               - coalesce(fc.free_credit, 0)           AS sales,
+             (SELECT count(DISTINCT player_id)::int FROM pd WHERE n > 0) AS period_ap
         FROM ids i
         LEFT JOIN dep ON dep.k = i.k
         LEFT JOIN wdr ON wdr.k = i.k
@@ -223,12 +227,8 @@ export async function GET(request: Request) {
      * 414 as 1,516. Asked of the period directly, both shapes agree, and a
      * company's drilldown reports the same AP as the row it was opened from.
      */
-    const apRes = await db.execute(sql`
-      SELECT count(DISTINCT d.player_id)::int AS ap
-        FROM deposits d
-        LEFT JOIN players pl ON pl.player_id = d.player_id
-       WHERE ${all(dw)} AND d.company_entity_id IS NOT NULL`);
-    const ap = Number((apRes.rows as unknown as { ap: number }[])[0]?.ap ?? 0);
+    const ap = Number(rows[0]?.period_ap ?? 0);
+    for (const r of rows) delete r.period_ap;
 
     return Response.json({
       summary: {
