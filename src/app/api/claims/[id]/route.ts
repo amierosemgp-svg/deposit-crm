@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { bankAccounts, claims, entities, transactions, users } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { jsonError } from "@/lib/api-helpers";
+import { assertMayRemove, jsonError } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 import { InsufficientBankBalanceError, moveBankBalance } from "@/lib/bank-balance";
 
@@ -278,17 +278,15 @@ export async function DELETE(
 ) {
   try {
     const user = await requireWriteUser();
-    const isAdmin = user.role === "super_admin";
     const { id } = await params;
 
     const [existing] = await db.select().from(claims).where(eq(claims.claim_id, Number(id)));
     if (!existing) return jsonError("Claim not found", 404);
-    const mine = isAdmin
-      ? user.companyIds === null || user.companyIds.includes(existing.entity_id)
-      : existing.recorded_by_user_id === user.user_id;
-    if (!mine) {
-      throw new AuthError(403, "Only the person who recorded it, or an admin, can remove it");
-    }
+    await assertMayRemove(
+      user,
+      existing.recorded_by_user_id,
+      !!user.ownedEntityIds?.includes(existing.entity_id),
+    );
     if (existing.status === "settled") {
       return jsonError("Reopen the claim before deleting it — settling it moved money", 422);
     }

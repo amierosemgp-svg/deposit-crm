@@ -104,7 +104,7 @@ try {
     lane(["menu and top bar on small screens", "menu.mjs", ids.id, ids.cs], ["new players in reports", "new-players.mjs", ids.id], ["casinos outside the reader's scope", "casino-scope.mjs"], ["recommend bonus rate", "recommend-rate.mjs", ids.id], ["bot feed by casino", "bot-feed.mjs"]),
     lane(...sheets(cash, "Deposit,Withdrawal")),
     lane(...sheets(credit, "Free Credit,Game Transfer"), ["first save", "first-save.mjs", credit.id]),
-    lane(...sheets(desk, "Clear Bank,Leader Transfer,Expenses,Claims")),
+    lane(...sheets(desk, "Clear Bank,Leader Transfer,Expenses,Claims"), ["who may delete a recorded row", "leader-delete.mjs", desk.id, desk.cs]),
   ]);
   // Alone and last: it signs out a whole group.
   results.push(await run("admins stay in their own main company", "admin-scope.mjs"));
