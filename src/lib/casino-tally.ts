@@ -108,6 +108,16 @@ export const TALLY_COMPANIES: TallyCompany[] = [
     sheet: monthlyFile(["Genting", "Casino"], "Genting Casino"),
     emailTo: ["genting99168@gmail.com"],
   },
+  {
+    key: "bigboss",
+    name: "BigBoss",
+    // BigBoss is the CRM company BETWIN, and its W member codes are kept on the
+    // "Betwin Transaction" sheet. The "BigBoss Transaction" sheet is a different
+    // casino's (Q codes), not this one.
+    entity: { id: 60 },
+    sheet: monthlyFile(["Betwin"], "Betwin"),
+    emailTo: ["betw2392@gmail.com"],
+  },
 ];
 
 /**
