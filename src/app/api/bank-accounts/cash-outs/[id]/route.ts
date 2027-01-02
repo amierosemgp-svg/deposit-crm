@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { bankAccounts, bankCashOuts, entities, transactions } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { jsonError } from "@/lib/api-helpers";
+import { assertMayRemove, jsonError } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 import { InsufficientBankBalanceError, moveBankBalance } from "@/lib/bank-balance";
 
@@ -297,12 +297,8 @@ export async function DELETE(
       if (user.companyIds !== null && !user.companyIds.includes(cashOut.entity_id)) {
         throw new AuthError(403, "Cash-out is outside your company scope");
       }
-      if (user.role !== "super_admin" && cashOut.recorded_by_user_id !== user.user_id) {
-        throw new AuthError(
-          403,
-          "Only the person who recorded it, or an admin, can remove it",
-        );
-      }
+      // The scope check above already settled that the casino is theirs.
+      await assertMayRemove(user, cashOut.recorded_by_user_id, true, txn);
 
       // A reversed row already gave the money back; refunding again would
       // credit the account twice for one withdrawal.

@@ -1,5 +1,5 @@
 import bcrypt from "bcryptjs";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { entities, users } from "@/db/schema";
@@ -19,7 +19,7 @@ const schema = z.object({
 
 /**
  * POST /api/team/leader — super_admin adds a leader (shareholder).
- * Creates the leader entity under the main company + the company_leader user,
+ * Creates the leader entity under the admin's own main company + the company_leader user,
  * and optionally their first company.
  */
 export async function POST(request: Request) {
@@ -37,7 +37,12 @@ export async function POST(request: Request) {
     const [main] = await db
       .select()
       .from(entities)
-      .where(eq(entities.entity_type, "main_company"));
+      .where(
+        and(
+          eq(entities.entity_type, "main_company"),
+          user.ownedEntityIds === null ? undefined : inArray(entities.entity_id, user.ownedEntityIds),
+        ),
+      );
     if (!main) return jsonError("Main company entity missing", 500);
 
     const result = await db.transaction(async (txn) => {

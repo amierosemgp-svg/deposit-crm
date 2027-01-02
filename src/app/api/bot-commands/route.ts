@@ -46,7 +46,7 @@ export async function GET(request: Request) {
       .orderBy(desc(botCommands.command_id))
       .limit(limit);
 
-    return Response.json({ count: rows.length, commands: rows.map(botCommandJson) });
+    return Response.json({ count: rows.length, commands: rows.map((c) => botCommandJson(c)) });
   } catch (e) {
     return (
       authErrorResponse(e) ?? (console.error(e), jsonError("Server error", 500))

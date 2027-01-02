@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import { isCreditIn } from "@/lib/credit-in";
 import { releaseFailedCreditIn } from "@/lib/failed-credit-in";
 import { z } from "zod";
 import { db } from "@/db";
@@ -99,13 +100,12 @@ export async function PATCH(
       }
 
       const nowIso = new Date().toISOString();
-      // from_game === to_game is not a move — it's a credit-in riding this
+      // One login on both ends is not a move — it's a credit-in riding this
       // queue because it is the only "go do something in the back-office"
       // queue the agent polls. Two things produce the shape: a recommend bonus
       // (/api/referral-bonuses/:id/assign) and a free credit
-      // (/api/free-credits). POST /api/game-transfers rejects from === to, so
-      // nothing else can.
-      const creditIn = row.from_game.toLowerCase() === row.to_game.toLowerCase();
+      // (/api/free-credits). Two logins of one game is a real move.
+      const creditIn = isCreditIn(row);
       // Which of the two it is only matters for the ledger label below — a
       // referral bonus row pointing at this transfer settles it.
       let isReferralCredit = false;
@@ -285,7 +285,8 @@ export async function PATCH(
            * The float follows the credit between kiosks: the source game gets
            * its own back, the destination spends its own.
            *
-           * Only on this branch. The credit-in above (from_game === to_game)
+           * Between two logins of one game the legs cancel, as they should.
+           * Only on this branch. The credit-in above (one login on both ends)
            * already debits through creditRecommendBonus, and applying both
            * legs there would cancel a debit that should stand.
            */

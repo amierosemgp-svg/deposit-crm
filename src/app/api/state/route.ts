@@ -1,6 +1,6 @@
-import { aliasedTable, and, asc, desc, eq, getTableColumns, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { aliasedTable, and, asc, desc, eq, getTableColumns, inArray, isNull, or, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { csCutoff } from "@/lib/report-sql";
+import { csViewWhere } from "@/lib/cs-limits";
 import { db } from "@/db";
 import {
   bankAccounts,
@@ -37,7 +37,7 @@ import {
 } from "@/lib/api-helpers";
 import { poolStock } from "@/lib/game-account-pool";
 import { casinosOfLeaders } from "@/lib/leader-casinos";
-import { expireStaleBotCommands } from "@/lib/bot-commands";
+import { botCommandJson, expireStaleBotCommands } from "@/lib/bot-commands";
 
 /** Members per company, per scope, for MEMBER_COUNTS_TTL_MS — see the GET. */
 const MEMBER_COUNTS_TTL_MS = 60_000;
@@ -66,11 +66,15 @@ let lastSweptAt = 0;
 /**
  * GET /api/state — the CRM's single scoped hydration endpoint.
  * Returns every collection the UI needs, filtered by the user's role scope.
- * The frontend polls this (10s) for live updates.
+ * The frontend polls this each minute, and re-reads it after a save or action.
  */
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const user = await requireUser();
+    // Screens ask GET /api/game-credits for the balances they show, and say so
+    // here. A tab opened before that existed doesn't, and has no other way to
+    // get them: it keeps receiving every balance until it is next reloaded.
+    const wantBalances = new URL(request.url).searchParams.get("balances") !== "0";
 
     /**
      * The roster is no longer sent here at all.
@@ -189,9 +193,23 @@ export async function GET() {
       memberCounts.set(countsKey, { at: Date.now(), rows: playerCounts });
     }
 
-    // CS agents' look-back window (see csCutoff). Leaders and admins see the
+    // CS agents' look-back window (see lib/cs-limits). Leaders and admins see the
     // full window.
-    const csCutoffIso = csCutoff(user);
+    // Per casino: a CS on two casinos sees each one's own window.
+    const [csDeposits, csWithdrawals, csGameTransfers, csBankTransfers] = await Promise.all([
+      csViewWhere(user, deposits.company_entity_id, deposits.created_at),
+      csViewWhere(user, players.company_entity_id, withdrawals.created_at),
+      csViewWhere(
+        user,
+        sql`(SELECT p.company_entity_id FROM players p WHERE p.player_id = ${gameTransfers.player_id})`,
+        gameTransfers.created_at,
+      ),
+      csViewWhere(
+        user,
+        sql`(SELECT a.entity_id FROM bank_accounts a WHERE a.account_id = ${bankTransfers.from_account_id})`,
+        bankTransfers.created_at,
+      ),
+    ]);
 
     const accountEntityIds =
       entityIds ?? entityTree.map((e) => e.entity_id);
@@ -329,7 +347,7 @@ export async function GET() {
         .where(
           and(
             depositScopeFilter(user),
-            csCutoffIso ? gte(deposits.created_at, csCutoffIso) : undefined,
+            csDeposits,
           ),
         )
         .orderBy(desc(deposits.created_at))
@@ -353,13 +371,13 @@ export async function GET() {
             .where(
               and(
                 inPlayerScope(withdrawals.player_id),
-                csCutoffIso ? gte(withdrawals.created_at, csCutoffIso) : undefined,
+                csWithdrawals,
               ),
             )
             .orderBy(desc(withdrawals.created_at))
             .limit(500)
         : Promise.resolve([]),
-      canSeePlayers
+      canSeePlayers && wantBalances
         ? db.select().from(gameCredits).where(inPlayerScope(gameCredits.player_id))
         : Promise.resolve([]),
       canSeePlayers
@@ -369,7 +387,7 @@ export async function GET() {
             .where(
               and(
                 inPlayerScope(gameTransfers.player_id),
-                csCutoffIso ? gte(gameTransfers.created_at, csCutoffIso) : undefined,
+                csGameTransfers,
               ),
             )
             .orderBy(desc(gameTransfers.created_at))
@@ -389,7 +407,7 @@ export async function GET() {
                       // it sent stays in its own list.
                       eq(bankTransfers.initiated_by_user_id, user.user_id),
                     ),
-                csCutoffIso ? gte(bankTransfers.created_at, csCutoffIso) : undefined,
+                csBankTransfers,
               ),
             )
             .orderBy(desc(bankTransfers.created_at))
@@ -507,15 +525,21 @@ export async function GET() {
         .select()
         .from(botCommands)
         .where(
-          user.companyIds === null
-            ? undefined
-            : or(
-                isNull(botCommands.company_entity_id),
-                inArray(
-                  botCommands.company_entity_id,
-                  companyIds.length ? companyIds : [-1],
+          and(
+            // Crawls only: the per-player balance checks and account requests
+            // are read on the player's profile, and twenty of them would push
+            // the crawl in flight out of this tail.
+            eq(botCommands.command, "crawl_bank"),
+            user.companyIds === null
+              ? undefined
+              : or(
+                  isNull(botCommands.company_entity_id),
+                  inArray(
+                    botCommands.company_entity_id,
+                    companyIds.length ? companyIds : [-1],
+                  ),
                 ),
-              ),
+          ),
         )
         .orderBy(desc(botCommands.command_id))
         .limit(20),
@@ -531,6 +555,24 @@ export async function GET() {
         ? db
             .select()
             .from(expenses)
+            // And those with no casino that their own group recorded.
+            .where(
+              user.companyIds === null
+                ? undefined
+                : or(
+                    inArray(expenses.company_entity_id, user.companyIds),
+                    and(
+                      isNull(expenses.company_entity_id),
+                      inArray(
+                        expenses.recorded_by_user_id,
+                        db
+                          .select({ id: users.user_id })
+                          .from(users)
+                          .where(inArray(users.entity_id, user.ownedEntityIds ?? [])),
+                      ),
+                    ),
+                  ),
+            )
             .orderBy(desc(expenses.expense_date))
             .limit(500)
         : user.companyIds?.length
@@ -546,7 +588,7 @@ export async function GET() {
        * Claims — money a person put in that the company owes back. Scoped the
        * same way expenses are: a company's own book, never the group's.
        */
-      user.role === "super_admin"
+      user.companyIds === null
         ? db.select().from(claims).orderBy(desc(claims.occurred_at)).limit(500)
         : user.companyIds?.length
           ? db
@@ -617,7 +659,7 @@ export async function GET() {
       playerCounts,
       deposits: scopedDeposits,
       withdrawals: scopedWithdrawals,
-      gameCredits: scopedCredits,
+      ...(wantBalances ? { gameCredits: scopedCredits } : {}),
       gameTransfers: scopedGameTransfers,
       bankAccounts: scopedAccounts,
       transferAccounts,
@@ -634,7 +676,9 @@ export async function GET() {
       expenses: scopedExpenses,
       claims: scopedClaims,
       botHealth: bots,
-      botCommands: scopedCommands,
+      // Through botCommandJson, never raw: a create_player row carries the new
+      // account's password until the bot finishes, and it is not CS's to see here.
+      botCommands: scopedCommands.map((c) => botCommandJson(c)),
       // Counts only — how many pre-registered accounts are left per game, so
       // the UI can warn before the pool runs dry. The accounts themselves are
       // never shipped to the browser.

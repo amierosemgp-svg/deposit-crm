@@ -10,6 +10,7 @@ import {
   dayLabel,
   findingDay,
   loadCrmBanks,
+  loadCrmExpenses,
   loadCrmFreeCredit,
   loadCrmRows,
   needsAction,
@@ -18,6 +19,7 @@ import {
   parseFreeCreditTab,
   parseTab,
   reconcile,
+  setAside,
   type BankLine,
   type CrmRow,
   type DayTotal,
@@ -83,7 +85,7 @@ export const TALLY_COMPANIES: TallyCompany[] = [
     entity: { id: 30 },
     sheet: monthlyFile(["Poker"], "Poker City"),
     requireBonus: true,
-    emailTo: ["ttthoseh@gmail.com"],
+    emailTo: ["ttthoseh@gmail.com", "pokercity7778@gmail.com"],
   },
   {
     key: "fishingstar",
@@ -106,10 +108,25 @@ export const TALLY_COMPANIES: TallyCompany[] = [
     sheet: monthlyFile(["Genting", "Casino"], "Genting Casino"),
     emailTo: ["genting99168@gmail.com"],
   },
+  {
+    key: "bigboss",
+    name: "BigBoss",
+    // BigBoss is the CRM company BETWIN, and its W member codes are kept on the
+    // "Betwin Transaction" sheet. The "BigBoss Transaction" sheet is a different
+    // casino's (Q codes), not this one.
+    entity: { id: 60 },
+    sheet: monthlyFile(["Betwin"], "Betwin"),
+    emailTo: ["betw2392@gmail.com"],
+  },
 ];
 
-/** How far across a month boundary an entry can sit and still pair up. */
-const MARGIN_DAYS = 2;
+/**
+ * How far back into last month entries are read, on both sides, so this
+ * month's can pair with them. Not just the edge: a night's deposits keyed into
+ * the CRM in a batch at 05:15 on the 1st are on last month's sheet, and a
+ * missing row can be keyed in days later.
+ */
+const MARGIN_DAYS = 15;
 
 const addDays = (day: string, n: number) =>
   new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400_000).toISOString().slice(0, 10);
@@ -298,11 +315,13 @@ export async function runTally(
     );
   }
 
-  // Early in the month, last month's final rows are needed so a CRM entry just
-  // after midnight on the 1st finds its sheet row. A monthly casino keeps them
-  // in last month's file; a fixed sheet has them in the same one. Only for
-  // pairing: nothing before monthStart is reported.
-  if (day < addDays(monthStart, MARGIN_DAYS)) {
+  // Last month's final rows, so a CRM entry early this month finds its sheet
+  // row. Read on every run, not only the first days: a pair made on the 1st
+  // must still be one on the 28th, or the CRM entry turns up again as "not on
+  // the sheet". A monthly casino keeps them in last month's file; a fixed
+  // sheet has them in the same one. Only for pairing: nothing before
+  // monthStart is reported.
+  {
     const edge = addDays(monthStart, -MARGIN_DAYS);
     try {
       let prev = file;
@@ -313,14 +332,25 @@ export async function runTally(
       }
       sheet.push(...prev.parse(py, pm).filter((r) => r.day >= edge && (withdrawals || r.kind === "deposit")));
     } catch {
-      notes.push(`(${MONTHS[pm - 1]} sheet not found; entries just after midnight on the 1st may show.)`);
+      notes.push(`(${MONTHS[pm - 1]} sheet not found; ${MONTHS[pm - 1]} entries keyed into the CRM this month may show.)`);
     }
   }
 
-  const crm = (await loadCrmRows(db, entityId, addDays(monthStart, -MARGIN_DAYS), addDays(day, 3))).filter(
+  let crm = (await loadCrmRows(db, entityId, addDays(monthStart, -MARGIN_DAYS), addDays(day, 3))).filter(
     (c) => withdrawals || c.kind === "deposit",
   );
-  const findings = reconcile(sheet, crm, monthStart, day);
+  let findings = reconcile(sheet, crm, monthStart, day);
+  // Reversed wrong entries, and sheet rows that are CRM expenses, are taken
+  // out of both the comparison and the totals; then everything is matched again.
+  const aside = setAside(
+    findings,
+    await loadCrmExpenses(db, entityId, addDays(monthStart, -MARGIN_DAYS), addDays(day, 3)),
+  );
+  if (aside.sheet.size || aside.crm.size) {
+    sheet = sheet.filter((r) => !aside.sheet.has(r));
+    crm = crm.filter((c) => !aside.crm.has(c));
+    findings = reconcile(sheet, crm, monthStart, day);
+  }
 
   // Free credit is compared as day totals, from this month's file only.
   let fcSheet: DayTotal[] | null = null;

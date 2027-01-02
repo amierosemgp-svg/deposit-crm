@@ -51,8 +51,8 @@ export async function POST(
         .for("update");
       if (!list) throw new AuthError(404, "List not found");
       if (
-        user.role !== "super_admin" &&
-        !user.ownedEntityIds?.includes(list.owner_leader_entity_id)
+        user.ownedEntityIds !== null &&
+        !user.ownedEntityIds.includes(list.owner_leader_entity_id)
       ) {
         throw new AuthError(403, "That list is outside your scope");
       }

@@ -3,7 +3,7 @@
 import { useEffect } from "react";
 import { useStore } from "@/lib/store";
 
-/** Hydrates the store from /api/state and polls every 10s while mounted. */
+/** Hydrates the store from /api/state and polls every minute while mounted. */
 export function StoreHydrator() {
   const startPolling = useStore((s) => s.startPolling);
   const stopPolling = useStore((s) => s.stopPolling);

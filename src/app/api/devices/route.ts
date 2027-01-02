@@ -9,7 +9,7 @@ import { getDevicePolicy, readDeviceId } from "@/lib/devices";
  * GET /api/devices — the browsers that have signed in.
  *
  * Everyone sees their own. A leader also sees the devices of users under
- * their entities, and the super admin sees all of them, because approving a
+ * their entities, and a super admin those of their whole group, because approving a
  * colleague's new laptop is an admin job — self-approval would make the
  * control decorative.
  */
@@ -18,9 +18,9 @@ export async function GET() {
     const me = await requireUser();
 
     let visibleUserIds: number[] | null = null; // null = everyone
-    if (me.role === "super_admin") {
+    if (me.role === "super_admin" && me.ownedEntityIds === null) {
       visibleUserIds = null;
-    } else if (me.role === "company_leader" && me.ownedEntityIds?.length) {
+    } else if ((me.role === "super_admin" || me.role === "company_leader") && me.ownedEntityIds?.length) {
       const staff = await db
         .select({ id: users.user_id })
         .from(users)

@@ -1,6 +1,7 @@
 /* Shared helpers for the bot CRUD endpoints (/api/bot/*).
  * Agent requests authenticate with an API key. A full-access key acts
  * system-wide; a casino-scoped key is held to its casino by lib/bot-scope. */
+import { isCreditIn } from "./credit-in";
 import { DuplicateGameAccountError } from "./game-name";
 import type {
   bankAccounts,
@@ -180,6 +181,11 @@ export function gameTransferJson(
     type: "game_transfer" as const,
     id: t.transfer_id,
     transfer_id: t.transfer_id,
+    // A credit-in — free credit, rebate or recommend bonus — rides this queue
+    // with from_game === to_game. Say so outright: only ADD the amount to
+    // to_game, never deduct from any game. Without the flag the agent read one
+    // as a normal transfer and took the RM 5 out of the player (#178, 20 Dec).
+    is_free_credit: isCreditIn(t),
     player_id: t.player_id,
     from_game: t.from_game,
     to_game: t.to_game,

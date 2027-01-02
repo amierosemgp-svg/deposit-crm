@@ -122,7 +122,6 @@ type StateResponse = {
   playerCounts: { company_entity_id: number; members: number }[];
   deposits: Deposit[];
   withdrawals: Withdrawal[];
-  gameCredits: GameCredit[];
   gameTransfers: GameTransfer[];
   bankAccounts: BankAccount[];
   /**
@@ -186,7 +185,10 @@ type Store = {
   playerCounts: { company_entity_id: number; members: number }[];
   deposits: Deposit[];
   withdrawals: Withdrawal[];
+  /** Balances of the players some screen asked for — see loadGameCredits. */
   gameCredits: GameCredit[];
+  /** Whose balances have arrived; a player missing here is unknown, not zero. */
+  gameCreditPlayers: Set<number>;
   gameTransfers: GameTransfer[];
   bankAccounts: BankAccount[];
   /**
@@ -241,6 +243,9 @@ type Store = {
   /** Sidebar collapsed to an icon rail (toggled from the top nav). */
   sidebarCollapsed: boolean;
   toggleSidebar: () => void;
+  /** The menu drawer, used below lg where the sidebar is not docked. */
+  mobileMenuOpen: boolean;
+  setMobileMenuOpen: (open: boolean) => void;
 
   /** Company selector in the top nav — null = all visible companies. */
   selectedCompanyId: number | null;
@@ -257,6 +262,10 @@ type Store = {
 
   // --- hydration ---
   refresh: () => Promise<void>;
+  /** One re-read shortly after the last of several quick edits. */
+  refreshSoon: () => void;
+  /** Run several actions with one re-read at the end instead of one each. */
+  batch: <T>(run: () => Promise<T>) => Promise<T>;
   startPolling: () => void;
   stopPolling: () => void;
 
@@ -531,6 +540,8 @@ type Store = {
    * on every render — ids already held cost nothing.
    */
   hydratePlayers: (ids: (number | null | undefined)[]) => Promise<void>;
+  /** Read (or re-read) these players' game balances. Use useGameCredits. */
+  loadGameCredits: (ids: number[]) => Promise<void>;
   /**
    * Search the roster on the server. Results are merged into the cache, so a
    * member picked from a search is then available to every lookup.
@@ -539,6 +550,21 @@ type Store = {
     q: string,
     opts?: { companyId?: number | null; limit?: number },
   ) => Promise<Player[]>;
+  /** The members with exactly these codes. Much quicker than a search. */
+  playersByCode: (codes: string[], opts?: { companyId?: number | null }) => Promise<Player[]>;
+  /**
+   * Every member holding one of these game logins, matched exactly. Null when
+   * any part of the lookup failed: half an answer can't say a login is unique.
+   * `sameCode` is everyone in reach using those members' codes, themselves
+   * included: two casinos can give the same code to different people.
+   */
+  playersByLogin: (
+    logins: string[],
+    opts?: { companyId?: number | null },
+  ) => Promise<{
+    players: Player[];
+    sameCode: { player_id: number; code: string; company_entity_id: number }[];
+  } | null>;
   /** One page of the roster, with the total, for a list that pages. */
   listPlayers: (opts: {
     q?: string;
@@ -667,6 +693,16 @@ type Store = {
 };
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+/** How often an idle tab re-reads; a save or an action re-reads at once. */
+export const POLL_MS = 60_000;
+/** Edits close together share one re-read, this long after the last. */
+const SETTLE_MS = 400;
+let soonTimer: ReturnType<typeof setTimeout> | null = null;
+/** Bulk actions running: their rows share one re-read at the end. */
+let batches = 0;
+/** Edits shown before the server confirmed them: how many are out, and a count of all. */
+let editsOut = 0;
+let editCount = 0;
 let knownDepositIds: Set<number> | null = null;
 
 /** Player ids hydratePlayers has asked for and not heard back on. */
@@ -699,7 +735,7 @@ export const useStore = create<Store>((set, get) => {
     const res = await api(path, init);
     if (!res.ok) return { ok: false, error: res.error };
     if (okMessage) get().pushNotification(okMessage);
-    await get().refresh();
+    if (!batches) await get().refresh();
     return { ok: true };
   }
 
@@ -715,6 +751,7 @@ export const useStore = create<Store>((set, get) => {
     deposits: [],
     withdrawals: [],
     gameCredits: [],
+    gameCreditPlayers: new Set(),
     gameTransfers: [],
     bankAccounts: [],
     transferAccounts: [],
@@ -737,6 +774,8 @@ export const useStore = create<Store>((set, get) => {
     sidebarCollapsed: false,
     toggleSidebar: () =>
       set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+    mobileMenuOpen: false,
+    setMobileMenuOpen: (open) => set({ mobileMenuOpen: open }),
 
     selectedCompanyId: null,
     setSelectedCompanyId: (companyId) => set({ selectedCompanyId: companyId }),
@@ -766,8 +805,32 @@ export const useStore = create<Store>((set, get) => {
       return true;
     },
 
+    refreshSoon: () => {
+      if (soonTimer) clearTimeout(soonTimer);
+      soonTimer = setTimeout(() => {
+        soonTimer = null;
+        void get().refresh();
+      }, SETTLE_MS);
+    },
+
+    batch: async (run) => {
+      batches++;
+      try {
+        return await run();
+      } finally {
+        batches--;
+        if (!batches) await get().refresh();
+      }
+    },
+
     refresh: async () => {
-      const res = await api<StateResponse>("/api/state");
+      const editsBefore = editCount;
+      // The minute runs from the last read, whatever asked for it.
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = setInterval(() => void get().refresh(), POLL_MS);
+      }
+      const res = await api<StateResponse>("/api/state?balances=0");
       if (!res.ok) {
         if (res.status === 401 && typeof window !== "undefined") {
           // The token may still verify at the Edge proxy (e.g. it was killed by
@@ -777,6 +840,12 @@ export const useStore = create<Store>((set, get) => {
           await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
           window.location.href = "/login";
         }
+        return;
+      }
+      // An edit made while this was on its way may not be in it, and applying it
+      // would flip that row back. Read again once the edit has settled.
+      if (editsOut || editsBefore !== editCount) {
+        get().refreshSoon();
         return;
       }
       const data = res.data!;
@@ -811,7 +880,7 @@ export const useStore = create<Store>((set, get) => {
     startPolling: () => {
       if (pollTimer) return;
       void get().refresh();
-      pollTimer = setInterval(() => void get().refresh(), 10_000);
+      pollTimer = setInterval(() => void get().refresh(), POLL_MS);
     },
     stopPolling: () => {
       if (pollTimer) clearInterval(pollTimer);
@@ -894,18 +963,21 @@ export const useStore = create<Store>((set, get) => {
       // Fully optimistic: reflect the change in the row immediately and do NOT
       // block on a full /api/state refresh (which sweeps + re-queries everything
       // and round-trips the DB — the source of the seconds-long lag when picking
-      // a game/bonus or assigning a player). The 10s poll reconciles; on failure
-      // we refresh to revert.
+      // a game/bonus or assigning a player). One re-read follows once the edits
+      // pause; on failure we refresh to revert.
       const players = get().players;
       set({
         deposits: get().deposits.map((d) =>
           d.deposit_id === depositId ? applyDepositPatch(d, patch, players) : d,
         ),
       });
+      editsOut++;
+      editCount++;
       const res = await api<{ deposit: Deposit; warning?: string }>(`/api/deposits/${depositId}`, {
         method: "PATCH",
         body: JSON.stringify(patch),
       });
+      editsOut--;
       if (!res.ok) {
         await get().refresh(); // revert the optimistic row to server truth
         return { ok: false, error: res.error };
@@ -921,6 +993,7 @@ export const useStore = create<Store>((set, get) => {
           ),
         });
       }
+      get().refreshSoon();
       return {
         ok: true,
         ...(saved ? { deposit: saved } : {}),
@@ -956,7 +1029,7 @@ export const useStore = create<Store>((set, get) => {
 
     reprocessDeposit: async (depositId) => {
       // Optimistic: flip the row to "pending" immediately so CS sees it become
-      // editable/approvable on click — not on the next 10s poll. mutate()
+      // editable/approvable on click — not on the next poll. mutate()
       // refreshes on success to reconcile with the server; on failure we refresh
       // to revert the row back to "failed".
       set({
@@ -988,7 +1061,7 @@ export const useStore = create<Store>((set, get) => {
       });
       if (!res.ok) return { ok: false, error: res.error };
 
-      // Put the queued command into state now rather than waiting up to 10s for
+      // Put the queued command into state now rather than waiting for
       // the next poll — the button has to show "Crawling…" on the click that
       // caused it, or the user presses it again.
       const command = res.data?.command;
@@ -1073,7 +1146,7 @@ export const useStore = create<Store>((set, get) => {
       // /api/state here made one click cost ~14 queries, two write sweeps and
       // the entire player list — seconds of spinner for a claim the server
       // settles in under 10ms. The row is updated here, the POST confirms it,
-      // and the 10s poll reconciles anything this got wrong.
+      // and one re-read afterwards reconciles anything this got wrong.
       const targetIds = ids ?? (id !== undefined ? [id] : []);
       const me = get().me;
       const claimed = new Set(targetIds);
@@ -1104,20 +1177,23 @@ export const useStore = create<Store>((set, get) => {
         }
       }
 
+      editsOut++;
+      editCount++;
       const res = await api<{ changed: number; skipped: number }>(
         "/api/assignments",
         { method: "POST", body: JSON.stringify({ kind, id, ids, assign }) },
       );
+      editsOut--;
       if (!res.ok) {
         await get().refresh(); // the claim was refused — put the rows back
         return { ok: false, error: res.error };
       }
 
       // Rows the server wouldn't move (someone else holds them, or they're past
-      // the point of release) are now wrong on screen — that, and only that,
-      // is worth paying for a reconcile.
+      // the point of release) are now wrong on screen, so that is waited for.
       const skipped = res.data?.skipped ?? 0;
       if (skipped > 0) await get().refresh();
+      else get().refreshSoon();
 
       return {
         ok: true,
@@ -1315,6 +1391,26 @@ export const useStore = create<Store>((set, get) => {
         }),
       }),
     deleteClaim: (claimId) => mutate(`/api/claims/${claimId}`, { method: "DELETE" }),
+    loadGameCredits: async (ids) => {
+      const chunks: number[][] = [];
+      for (let i = 0; i < ids.length; i += 500) chunks.push(ids.slice(i, i + 500));
+      await Promise.all(
+        chunks.map(async (chunk) => {
+          const res = await api<{ game_credits: GameCredit[] }>(
+            `/api/game-credits?players=${chunk.join(",")}`,
+          );
+          // A failed read keeps what was there; the next poll asks again.
+          if (!res.ok || !res.data) return;
+          const fresh = res.data.game_credits;
+          const asked = new Set(chunk);
+          set((s) => ({
+            gameCredits: s.gameCredits.filter((c) => !asked.has(c.player_id)).concat(fresh),
+            gameCreditPlayers: new Set([...s.gameCreditPlayers, ...chunk]),
+          }));
+        }),
+      );
+    },
+
     hydratePlayers: async (ids) => {
       const want = [...new Set(ids.filter((id): id is number => typeof id === "number" && id > 0))];
       if (!want.length) return;
@@ -1342,12 +1438,45 @@ export const useStore = create<Store>((set, get) => {
     },
 
     searchPlayers: async (q, opts) => {
-      const qs = new URLSearchParams({ q, limit: String(opts?.limit ?? 25) });
+      const qs = new URLSearchParams({ q, limit: String(opts?.limit ?? 25), total: "0" });
       if (opts?.companyId != null) qs.set("company", String(opts.companyId));
       const res = await api<{ players: Player[] }>(`/api/players?${qs}`);
       if (!res.ok || !res.data) return [];
       mergePlayers(set, get, res.data.players);
       return res.data.players;
+    },
+
+    playersByCode: async (codes, opts) => {
+      const found: Player[] = [];
+      for (let i = 0; i < codes.length; i += 100) {
+        const qs = new URLSearchParams();
+        for (const c of codes.slice(i, i + 100)) qs.append("code", c);
+        if (opts?.companyId != null) qs.set("company", String(opts.companyId));
+        const res = await api<{ players: Player[] }>(`/api/players?${qs}`);
+        if (res.ok && res.data) found.push(...res.data.players);
+      }
+      mergePlayers(set, get, found);
+      return found;
+    },
+
+    playersByLogin: async (logins, opts) => {
+      type SameCode = { player_id: number; code: string; company_entity_id: number };
+      const found = new Map<number, Player>();
+      const sameCode = new Map<number, SameCode>();
+      for (let i = 0; i < logins.length; i += 100) {
+        const qs = new URLSearchParams();
+        for (const l of logins.slice(i, i + 100)) qs.append("login", l);
+        if (opts?.companyId != null) qs.set("company", String(opts.companyId));
+        const res = await api<{ players: Player[]; same_code?: SameCode[] }>(
+          `/api/players?${qs}`,
+        );
+        if (!res.ok || !res.data) return null;
+        for (const p of res.data.players) found.set(p.player_id, p);
+        for (const s of res.data.same_code ?? []) sameCode.set(s.player_id, s);
+      }
+      const list = [...found.values()];
+      mergePlayers(set, get, list);
+      return { players: list, sameCode: [...sameCode.values()] };
     },
 
     listPlayers: async ({ q, companyId, limit = 100, offset = 0, prefix, lastDep, uplineId, status }) => {

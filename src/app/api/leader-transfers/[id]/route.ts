@@ -10,7 +10,7 @@ import {
   users,
 } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { jsonError, leaderTransferEntityIds, transferEntityIds } from "@/lib/api-helpers";
+import { assertMayRemove, jsonError, leaderTransferEntityIds, transferEntityIds } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 import { InsufficientBankBalanceError, moveBankBalance } from "@/lib/bank-balance";
 import { casinosOfLeaders, resolveEndCasino } from "@/lib/leader-casinos";
@@ -417,9 +417,9 @@ export async function PATCH(
  * withdrawal deletes unwind their bookings. Cash ends moved nothing and so
  * need nothing.
  *
- * Whoever recorded it may remove it, and an admin may remove any. A leader
- * settling with another is a private arrangement between them; the person who
- * typed it is the one who knows it was wrong.
+ * Whoever recorded it may remove it, and an admin may remove any. A leader may
+ * also remove what their own CS typed, but not what the other leader's CS did:
+ * a settlement is a private arrangement between the two of them.
  */
 export async function DELETE(
   _request: Request,
@@ -453,12 +453,8 @@ export async function DELETE(
       ) {
         throw new AuthError(403, "Neither end of that transfer is in your scope");
       }
-      if (user.role !== "super_admin" && row.created_by_user_id !== user.user_id) {
-        throw new AuthError(
-          403,
-          "Only the person who recorded it, or an admin, can remove it",
-        );
-      }
+      // The scope check above already settled that one end is theirs.
+      await assertMayRemove(user, row.created_by_user_id, true, txn);
 
       // Put the money back: the sender is refunded, the receiver gives it up.
       const balances: Record<string, number> = {};

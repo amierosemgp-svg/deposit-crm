@@ -461,6 +461,17 @@ function minutes(day: string, time: string | null): number {
   return Date.UTC(y, m - 1, d, hh, mm) / 60000;
 }
 
+/**
+ * A member code as compared, not as shown. CS sometimes types stray symbols
+ * on the sheet ("ABC123*", "ABC123**") for a CRM username "ABC123"; that's the
+ * same player, so codes are compared on letters and digits only. Safe because
+ * CRM usernames are letters and digits (bar a few keyed as dates, "4/12/2026"):
+ * no two players in one casino squash to the same key (checked against prod,
+ * Dec 2026). Every comparison of codes goes through here so they can't drift.
+ */
+const codeKey = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+const sameCode = (s: SheetRow, c: CrmRow) => codeKey(s.code) === codeKey(c.code);
+
 /** The bonus was keyed differently. A sheet without a Bonus column never differs. */
 const bonusDiffers = (s: SheetRow, c: CrmRow) => s.bonusCents != null && s.bonusCents !== c.bonusCents;
 
@@ -478,12 +489,12 @@ function gap(a: { day: string; time: string | null }, b: { day: string; time: st
 function pairUp(sheet: SheetRow[], crm: CrmRow[]) {
   const byKey = new Map<string, CrmRow[]>();
   for (const c of crm) {
-    const k = `${c.kind}|${c.code}|${c.cents}`;
+    const k = `${c.kind}|${codeKey(c.code)}|${c.cents}`;
     byKey.set(k, [...(byKey.get(k) ?? []), c]);
   }
   const pairs: { g: number; b: number; s: SheetRow; c: CrmRow }[] = [];
   for (const s of sheet) {
-    for (const c of byKey.get(`${s.kind}|${s.code}|${s.cents}`) ?? []) {
+    for (const c of byKey.get(`${s.kind}|${codeKey(s.code)}|${s.cents}`) ?? []) {
       const g = gap(s, c);
       if (g <= MATCH_WINDOW_MIN) pairs.push({ g, b: bonusDiffers(s, c) ? 1 : 0, s, c });
     }
@@ -584,12 +595,12 @@ export function reconcile(
       findings.push({ type: wrongBonus ? "bonus" : type, s, c });
     }
   };
-  claim("amount", (s, c) => s.code === c.code && s.cents !== c.cents, 60);
-  claim("code", (s, c) => s.cents === c.cents && s.code !== c.code, 10);
+  claim("amount", (s, c) => sameCode(s, c) && s.cents !== c.cents, 60);
+  claim("code", (s, c) => s.cents === c.cents && !sameCode(s, c), 10);
   // A missing row keyed in days later carries the day it was keyed, not the
   // day it happened (the CRM stamps a manual entry with "now"). Same member
   // and amount anywhere in the month is that row, not two separate problems.
-  claim("late", (s, c) => s.code === c.code && s.cents === c.cents, Infinity);
+  claim("late", (s, c) => sameCode(s, c) && s.cents === c.cents, Infinity);
 
   for (const s of sheetLeft) findings.push({ type: "sheet-only", s });
   for (const c of crmLeft) findings.push({ type: "crm-only", c });
@@ -601,6 +612,125 @@ export function reconcile(
       const kb = "s" in b ? `${b.s.day} ${b.s.time ?? ""}` : `${b.c.day} ${b.c.time ?? ""}`;
       return ka.localeCompare(kb);
     });
+}
+
+// ── rows that aren't a player's money ───────────────────────────────────────
+
+/** An expense in the CRM, as the sheet would show it: money in is a deposit row. */
+export type CrmExpense = { id: number; kind: Kind; day: string; time: string | null; cents: number; bank: string };
+
+/**
+ * One casino's expenses in [from, to), with the account they moved. A negative
+ * amount is money in (bank profit, unclaimed transfers), which the sheet keeps
+ * on its deposit tab as a row like "A" or "UNCLAIM"; a positive one is money
+ * out, kept on the withdrawal tab when it isn't filtered out as NON_GAME.
+ */
+export async function loadCrmExpenses(
+  db: typeof Db,
+  entityId: number,
+  from: string,
+  to: string,
+): Promise<CrmExpense[]> {
+  const res = await db.execute(sql`
+    SELECT e.expense_id AS id,
+           round(e.amount * 100)::bigint AS cents,
+           coalesce(nullif(trim(a.label), ''), a.bank_name, '') AS bank,
+           to_char(e.expense_date AT TIME ZONE ${BUSINESS_TZ}, 'YYYY-MM-DD') AS day,
+           to_char(e.expense_date AT TIME ZONE ${BUSINESS_TZ}, 'HH24:MI') AS time
+      FROM expenses e LEFT JOIN bank_accounts a ON a.account_id = e.paid_from_account_id
+     WHERE (e.company_entity_id = ${entityId} OR a.entity_id = ${entityId})
+       AND e.amount <> 0
+       AND e.expense_date >= (${from}::date)::timestamp AT TIME ZONE ${BUSINESS_TZ}
+       AND e.expense_date <  (${to}::date)::timestamp AT TIME ZONE ${BUSINESS_TZ}
+  `);
+  return (res.rows as Record<string, unknown>[]).map((r) => {
+    const cents = Number(r.cents);
+    return {
+      id: Number(r.id),
+      kind: cents < 0 ? "deposit" : "withdrawal",
+      cents: Math.abs(cents),
+      bank: String(r.bank ?? ""),
+      day: String(r.day),
+      time: r.time == null ? null : String(r.time),
+    };
+  });
+}
+
+/**
+ * The same account on both sides. The sheet and the CRM mostly use the same
+ * short names, but not always ("HLBB" on the sheet, "HLB" in the CRM), so one
+ * may extend the other by letters; never by a digit, which is another account
+ * ("BSN" and "BSN 2").
+ */
+function sameBank(a: string, b: string): boolean {
+  const [x, y] = [bankKey(a), bankKey(b)].sort((p, q) => p.length - q.length);
+  if (!x) return false;
+  return y === x || (y.startsWith(x) && /^[a-z]+$/.test(y.slice(x.length)));
+}
+
+/** How long after a wrong entry its reversing withdrawal can come. */
+const REVERSAL_WINDOW_MIN = 24 * 60;
+
+type Entry = { kind: Kind; day: string; time: string | null; code: string; cents: number };
+
+/**
+ * Rows left over by reconcile that are no problem, to be taken out before it
+ * runs again:
+ *
+ * - A wrong deposit and the withdrawal that undoes it. CS can't delete a row
+ *   on the sheet, so a deposit keyed wrong is cancelled by a withdrawal of the
+ *   same member and amount, then the right one is keyed. The pair sits on one
+ *   side only; the other side has just the right deposit. Same in the CRM.
+ * - Sheet rows that are a CRM expense: bank profit and unclaimed money ("A",
+ *   "UNCLAIM") are keyed in the CRM as a negative expense, not a deposit.
+ *
+ * Only leftovers are looked at, so a real deposit and withdrawal that both
+ * sides have still pair up as themselves first.
+ */
+export function setAside(findings: Finding[], expenses: CrmExpense[]) {
+  const sheetLeft = findings.flatMap((f) => (f.type === "sheet-only" ? [f.s] : []));
+  const crmLeft = findings.flatMap((f) => (f.type === "crm-only" ? [f.c] : []));
+
+  /** One-to-one, tightest first, from pairs that fit. */
+  const take = <A, B>(cands: { g: number; a: A; b: B }[], usedA: Set<A>, usedB: Set<B>) => {
+    cands.sort((p, q) => p.g - q.g);
+    for (const { a, b } of cands) {
+      if (usedA.has(a) || usedB.has(b)) continue;
+      usedA.add(a);
+      usedB.add(b);
+    }
+  };
+
+  const reversals = <R extends Entry>(rows: R[]) => {
+    const used = new Set<R>();
+    const cands: { g: number; a: R; b: R }[] = [];
+    for (const d of rows) {
+      if (d.kind !== "deposit") continue;
+      for (const w of rows) {
+        if (w.kind !== "withdrawal" || w.cents !== d.cents || codeKey(w.code) !== codeKey(d.code)) continue;
+        if (d.time && w.time && minutes(w.day, w.time) < minutes(d.day, d.time)) continue;
+        const g = gap(d, w);
+        if (g <= REVERSAL_WINDOW_MIN) cands.push({ g, a: d, b: w });
+      }
+    }
+    take(cands, used, used);
+    return used;
+  };
+  const sheet = reversals(sheetLeft);
+  const crm = reversals(crmLeft);
+
+  const cands: { g: number; a: SheetRow; b: CrmExpense }[] = [];
+  for (const s of sheetLeft) {
+    if (sheet.has(s)) continue;
+    for (const e of expenses) {
+      if (e.kind !== s.kind || e.cents !== s.cents || !sameBank(s.bank, e.bank)) continue;
+      const g = gap(s, e);
+      if (g <= MATCH_WINDOW_MIN) cands.push({ g, a: s, b: e });
+    }
+  }
+  take(cands, sheet, new Set<CrmExpense>());
+
+  return { sheet, crm };
 }
 
 // ── the report ──────────────────────────────────────────────────────────────

@@ -18,8 +18,9 @@ import {
   Network,
   Percent,
   type LucideIcon,
-  Sheet,
+  Sheet as SheetIcon,
 } from "lucide-react";
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { useStore } from "@/lib/store";
 import { isForfeit } from "@/lib/points-adjustment";
@@ -109,7 +110,7 @@ const NAV: NavGroup[] = [
       {
         href: "/monthly-sheet",
         label: "Monthly Sheet",
-        icon: Sheet,
+        icon: SheetIcon,
         roles: ["super_admin"],
       },
     ],
@@ -139,7 +140,19 @@ export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
   const me = useStore((s) => s.me);
-  const collapsed = useStore((s) => s.sidebarCollapsed);
+  const railCollapsed = useStore((s) => s.sidebarCollapsed);
+  const menuOpen = useStore((s) => s.mobileMenuOpen);
+  const setMenuOpen = useStore((s) => s.setMobileMenuOpen);
+
+  // Below lg the menu is a drawer. Going to another page, or widening the
+  // window until the docked sidebar is back, closes it.
+  useEffect(() => setMenuOpen(false), [pathname, setMenuOpen]);
+  useEffect(() => {
+    const wide = window.matchMedia("(min-width: 64rem)");
+    const close = () => wide.matches && setMenuOpen(false);
+    wide.addEventListener("change", close);
+    return () => wide.removeEventListener("change", close);
+  }, [setMenuOpen]);
   const pendingDeposits = useStore((s) =>
     s.deposits.filter((d) => d.status === "pending").length,
   );
@@ -189,13 +202,10 @@ export function Sidebar() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [flatHrefs, pathname, router]);
 
-  return (
-    <aside
-      className={cn(
-        "hidden h-full shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200 lg:flex",
-        collapsed ? "w-16" : "w-60",
-      )}
-    >
+  // One menu, drawn twice: docked on a wide screen, in the drawer on a narrow
+  // one. The drawer is never the icon rail.
+  const menu = (collapsed: boolean) => (
+    <>
       {/* Own scroll container: a long nav scrolls inside the sidebar, leaving
           the footer pinned and the page's own scroll untouched.
 
@@ -264,6 +274,7 @@ export function Sidebar() {
                   <Link
                     key={item.href}
                     href={item.href}
+                    onClick={() => setMenuOpen(false)}
                     className={cn(
                       "group flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium transition-colors",
                       active
@@ -300,6 +311,30 @@ export function Sidebar() {
           </>
         )}
       </div>
-    </aside>
+    </>
+  );
+
+  return (
+    <>
+      <aside
+        className={cn(
+          "hidden h-full shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200 lg:flex",
+          railCollapsed ? "w-16" : "w-60",
+        )}
+      >
+        {menu(railCollapsed)}
+      </aside>
+      <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
+        <SheetContent
+          side="left"
+          className="gap-0 bg-sidebar text-sidebar-foreground data-[side=left]:w-64 lg:hidden"
+        >
+          <SheetTitle className="flex h-14 shrink-0 items-center border-b border-sidebar-border px-4 text-sm font-semibold">
+            Menu
+          </SheetTitle>
+          {menu(false)}
+        </SheetContent>
+      </Sheet>
+    </>
   );
 }

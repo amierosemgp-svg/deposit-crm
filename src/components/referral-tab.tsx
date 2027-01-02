@@ -13,7 +13,7 @@ import { toast } from "sonner";
 /**
  * Who referred this player, and who they referred.
  *
- * The upline is the money-bearing link — it decides who gets 20% of this
+ * The upline is the money-bearing link — it decides who earns a share of this
  * player's first deposit — so it's set here deliberately by CS rather than
  * inferred from anything.
  */

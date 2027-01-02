@@ -195,10 +195,11 @@ export async function GET(request: Request) {
     }
 
     // ---------- Agent ----------
-    // Not company-scoped: the agent is shared infrastructure, and its feed is
-    // already on the Agent Health page for every role.
     if (wants("agent")) {
       const conds: SQL[] = [...dateConds(sql`e.occurred_at`)];
+      if (companyIds !== null) {
+        conds.push(sql`e.company_entity_id in (${idList(companyIds)})`);
+      }
       if (category && category !== "all") {
         conds.push(sql`e.level::text = ${category}`);
       }
@@ -223,7 +224,7 @@ export async function GET(request: Request) {
                e.message as summary,
                null::integer as actor_user_id,
                e.bot_id::text as actor_label,
-               null::integer as company_entity_id,
+               e.company_entity_id as company_entity_id,
                null::text as target_label,
                null::numeric as amount,
                e.context as details

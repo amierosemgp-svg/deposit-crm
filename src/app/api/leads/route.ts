@@ -8,7 +8,7 @@ import { jsonError } from "@/lib/api-helpers";
  * GET /api/leads — every lead under the lists the user may see, with whether
  * that person has already become a member. Powers the Players page's Leads tab.
  *
- * Super-admin sees all lists; a company leader sees the lists they own.
+ * A super admin sees their own group's lists; a company leader the lists they own.
  */
 export async function GET() {
   try {
@@ -19,7 +19,7 @@ export async function GET() {
 
     const lists = await db.select().from(leadLists).orderBy(desc(leadLists.created_at));
     const visible =
-      user.role === "super_admin"
+      user.ownedEntityIds === null
         ? lists
         : lists.filter((l) => user.ownedEntityIds?.includes(l.owner_leader_entity_id));
     const listIds = visible.map((l) => l.list_id);

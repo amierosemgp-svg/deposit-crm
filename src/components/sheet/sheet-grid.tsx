@@ -56,6 +56,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, Loader2 } from "lucide-react";
+import { moveRange, rowMapBetween } from "@/lib/sheet-rows";
 import { cn } from "@/lib/utils";
 
 /**
@@ -160,6 +161,8 @@ type Editing = CellPos & {
    * with the current value highlighted, and typing starts filtering.
    */
   browse: boolean;
+  /** The saved row being edited, or null for an entry row. */
+  rowId: string | number | null;
 };
 
 function colLetter(index: number): string {
@@ -904,10 +907,12 @@ export function SheetGrid({
   rows,
   drafts,
   onDraftsChange,
+  filledFrom,
   draftStatus,
   entryColumns: entryColumnsProp,
   widthStorageKey,
   flushRef,
+  editingDraftRef,
   readOnly = false,
   noEntry = false,
   committedEditValue,
@@ -926,11 +931,19 @@ export function SheetGrid({
   hasMore = false,
   loadingMore = false,
   loading = false,
+  olderCount = 0,
+  onLoadOlder,
+  onLoadAll,
 }: {
   columns: SheetColumn[];
   rows: SheetRow[];
   drafts: string[][];
   onDraftsChange: (next: string[][]) => void;
+  /**
+   * Entry rows the page completed on its own, against the rows they came
+   * from. Such a change keeps the undo history; any other from outside drops it.
+   */
+  filledFrom?: WeakMap<string[][], string[][]>;
   draftStatus: (draft: string[], index: number) => DraftStatus;
   /**
    * The NEW ENTRIES dock's own columns, when they differ from the saved list's.
@@ -966,6 +979,8 @@ export function SheetGrid({
   flushRef?: React.MutableRefObject<
     null | (() => { draftIndex: number; col: number; value: string } | null)
   >;
+  /** Kept at the entry row the editor is open on, or null. */
+  editingDraftRef?: React.MutableRefObject<number | null>;
   readOnly?: boolean;
   /**
    * Hide the NEW ENTRIES dock while saved rows stay editable — for a list
@@ -1026,6 +1041,15 @@ export function SheetGrid({
   loadingMore?: boolean;
   /** The rows for what the owner is showing haven't arrived yet. */
   loading?: boolean;
+  /**
+   * Older rows the owner knows of but hasn't fetched. They sit above the first
+   * row held: numbered for, asked for as the top comes into view, and brought
+   * in by `onLoadAll` when a shortcut reaches for the first row or every row.
+   */
+  olderCount?: number;
+  onLoadOlder?: () => void;
+  /** Resolves once everything that will come has come. */
+  onLoadAll?: () => Promise<void>;
   suggestionQuery?: (
     rowIndex: number,
     colIndex: number,
@@ -1131,6 +1155,8 @@ export function SheetGrid({
    * without ever touching the mouse. Cleared by arrows, clicks and Escape.
    */
   const tabOriginRef = useRef<CellPos | null>(null);
+  /** Cell whose list opens once the editor now closing has unmounted. */
+  const pendingOpenRef = useRef<CellPos | null>(null);
   /**
    * True once the current edit session has been resolved (committed or
    * cancelled). The editor input blurs when it unmounts, and that blur handler
@@ -1144,12 +1170,80 @@ export function SheetGrid({
   const nCols = columns.length;
   const draftStart = rows.length;
 
+  /**
+   * Rows arrived or left (a save, the poll, a filter): carry the selection and
+   * any open editor along with the row they are on.
+   *
+   * Done while rendering, not in an effect, so there is no moment on screen —
+   * and no keystroke — where the old number points at somebody else's row.
+   */
+  const [placedRows, setPlacedRows] = useState(rows);
+  /** Counts edits dropped because their saved row left the sheet. */
+  const [droppedEdits, setDroppedEdits] = useState(0);
+  if (placedRows !== rows) {
+    setPlacedRows(rows);
+    const map = rowMapBetween(placedRows, rows);
+    if (map) {
+      const held = heldRanges.flatMap((b) => moveRange(b, map));
+      if (sel) {
+        const e = ext ?? sel;
+        const live = moveRange(
+          {
+            r1: Math.min(sel.r, e.r),
+            r2: Math.max(sel.r, e.r),
+            c1: Math.min(sel.c, e.c),
+            c2: Math.max(sel.c, e.c),
+          },
+          map,
+        );
+        const selR = map(sel.r);
+        const extR = map(e.r);
+        const whole =
+          selR !== null &&
+          extR !== null &&
+          live.length === 1 &&
+          live[0].r1 === Math.min(selR, extR) &&
+          live[0].r2 === Math.max(selR, extR);
+        if (whole) {
+          setSel({ r: selR, c: sel.c });
+          if (ext) setExt({ r: extR, c: ext.c });
+        } else {
+          held.push(...live);
+          const r = selR ?? held.at(-1)?.r2;
+          setSel(r === undefined ? null : { r, c: sel.c });
+          setExt(null);
+        }
+      }
+      if (heldRanges.length || held.length) setHeldRanges(held);
+      if (editing) {
+        const r = map(editing.r);
+        setEditing(r === null ? null : { ...editing, r });
+        if (r === null) setDroppedEdits((n) => n + 1);
+      }
+    }
+  }
+  /** The same for the row numbers kept in refs, once the new rows are in. */
+  const refRowsRef = useRef(rows);
+  useLayoutEffect(() => {
+    const map = rowMapBetween(refRowsRef.current, rows);
+    refRowsRef.current = rows;
+    if (!map) return;
+    for (const ref of [tabOriginRef, pendingOpenRef]) {
+      if (!ref.current) continue;
+      const r = map(ref.current.r);
+      ref.current = r === null ? null : { r, c: ref.current.c };
+    }
+  }, [rows]);
+
   // ---- infinite scroll over the committed rows ----
 
   // How many of the latest committed rows are rendered; older ones mount as
   // the user scrolls up past the sentinel.
   const [visibleCount, setVisibleCount] = useState(LOAD_CHUNK);
-  const hiddenAbove = Math.max(0, rows.length - visibleCount);
+  // A list its owner pages from the bottom (the member roster) shows all it
+  // holds: trimmed to the latest chunk, its first rows would vanish when the
+  // second page landed, and the next page waits for nothing to be hidden.
+  const hiddenAbove = onLoadMore ? 0 : Math.max(0, rows.length - visibleCount);
   const visibleRows = hiddenAbove ? rows.slice(hiddenAbove) : rows;
   const topSentinelRef = useRef<HTMLTableRowElement>(null);
   // scrollHeight snapshot taken when a chunk load starts, so the viewport can
@@ -1171,6 +1265,17 @@ export function SheetGrid({
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
     noticeTimer.current = setTimeout(() => setNotice(null), 3500);
   }, []);
+
+  useEffect(() => {
+    if (!droppedEdits) return;
+    editDoneRef.current = true;
+    containerRef.current?.focus();
+    const t = setTimeout(
+      () => flash("That row left the sheet while you were typing, so nothing was changed."),
+      0,
+    );
+    return () => clearTimeout(t);
+  }, [droppedEdits, flash]);
 
   const cellValue = useCallback(
     (r: number, c: number): string =>
@@ -1425,6 +1530,25 @@ export function SheetGrid({
     [hiddenAbove, rows.length, scrollCellIntoView, scrollToEdge, draftStart],
   );
 
+  /**
+   * A shortcut that reaches past the rows held — select all, a whole column,
+   * the first row — waits here while the owner fetches the rest. Acting on
+   * what happens to be loaded would copy half a month and look like all of it.
+   */
+  const [reach, setReach] = useState<{ to: "all" | "column" | "top"; extend: boolean; ready: boolean } | null>(null);
+  const reachFor = useCallback(
+    (to: "all" | "column" | "top", extend = false): boolean => {
+      if (!olderCount || !onLoadAll) return false;
+      flash("Loading the earlier rows…");
+      const mine = { to, extend, ready: false };
+      setReach(mine);
+      // Only if nothing else was pressed meanwhile.
+      void onLoadAll().then(() => setReach((r) => (r === mine ? { ...mine, ready: true } : r)));
+      return true;
+    },
+    [olderCount, onLoadAll, flash],
+  );
+
   const moveTo = useCallback(
     (r: number, c: number, extend = false) => {
       const nr = Math.max(0, Math.min(nRows - 1, r));
@@ -1445,15 +1569,43 @@ export function SheetGrid({
     [nRows, nCols, draftStart, entryColumns.length, revealCell],
   );
 
-  // Load the next older chunk whenever the sentinel row scrolls into view.
+  /** Ctrl+A: every row. `column` is Ctrl+Space: the columns under the selection. */
+  const selectRows = useCallback(
+    (column: boolean) => {
+      if (!nRows || (column && !sel)) return;
+      const c1 = column && sel ? Math.min(sel.c, (ext ?? sel).c) : 0;
+      const c2 = column && sel ? Math.max(sel.c, (ext ?? sel).c) : Math.max(nCols, entryColumns.length) - 1;
+      setHeldRanges([]);
+      setSel({ r: 0, c: c1 });
+      setExt({ r: nRows - 1, c: c2 });
+    },
+    [nRows, nCols, entryColumns.length, sel, ext],
+  );
   useEffect(() => {
-    if (!hiddenAbove) return;
+    if (!reach?.ready) return;
+    // The rows are in: do what the shortcut asked for.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setReach(null);
+    if (olderCount) flash(`${olderCount.toLocaleString()} earlier rows didn't load, so they aren't included.`);
+    if (reach.to === "top") moveTo(0, (reach.extend ? (ext ?? sel) : sel)?.c ?? 0, reach.extend);
+    else selectRows(reach.to === "column");
+  }, [reach, olderCount, flash, moveTo, selectRows, sel, ext]);
+
+  // Load the next older chunk whenever the sentinel row scrolls into view —
+  // rows already held first, then the owner's next page.
+  const askOlder = !hiddenAbove && olderCount > 0 && !loading;
+  useEffect(() => {
+    if (!hiddenAbove && !askOlder) return;
     const root = mainScrollRef.current;
     const el = topSentinelRef.current;
     if (!root || !el) return;
     const io = new IntersectionObserver(
       (entries) => {
         if (!entries.some((en) => en.isIntersecting)) return;
+        if (askOlder) {
+          onLoadOlder?.();
+          return;
+        }
         if (prevScrollHeightRef.current === null) {
           prevScrollHeightRef.current = root.scrollHeight;
         }
@@ -1465,7 +1617,7 @@ export function SheetGrid({
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [hiddenAbove, rows.length]);
+  }, [hiddenAbove, rows.length, askOlder, onLoadOlder]);
 
   /**
    * Ask the owner for the next page as the end of the list comes into view.
@@ -1552,14 +1704,19 @@ export function SheetGrid({
     redoRef.current = [];
   }, []);
 
+  const shownDraftsRef = useRef(drafts);
   useEffect(() => {
+    const before = shownDraftsRef.current;
+    shownDraftsRef.current = drafts;
     if (ownChangeRef.current) {
       ownChangeRef.current = false;
       return;
     }
+    // Cells filled in behind the last edit belong to it: one undo takes both.
+    if (before === drafts || filledFrom?.get(drafts) === before) return;
     undoRef.current = [];
     redoRef.current = [];
-  }, [drafts]);
+  }, [drafts, filledFrom]);
 
   const changeDrafts = useCallback(
     (next: string[][]) => {
@@ -1695,15 +1852,24 @@ export function SheetGrid({
             : ((r < draftStart ? committedEditValue?.(r, c) : undefined) ?? cellValue(r, c)),
         replace: seed !== undefined,
         browse,
+        rowId: r < draftStart ? rows[r].id : null,
       });
     },
-    [readOnly, draftStart, cellValue, flash, committedEditable, committedEditValue, onEditStart, entryColumns],
+    [readOnly, rows, draftStart, cellValue, flash, committedEditable, committedEditValue, onEditStart, entryColumns],
   );
 
   const commitWith = useCallback(
     (value: string, move: "down" | "right" | "left" | "up" | "none") => {
       if (!editing || editDoneRef.current) return;
       editDoneRef.current = true;
+      if ((rows[editing.r]?.id ?? null) !== editing.rowId) {
+        // Backstop: what was typed belongs to another row than the one at this
+        // number. Losing it is a retype; writing it is a wrong deposit.
+        setEditing(null);
+        containerRef.current?.focus();
+        flash("The sheet moved while you were typing, so nothing was changed. Please type it again.");
+        return;
+      }
       if (editing.r < draftStart) {
         // In-place edit of a committed cell — hand it to the parent, and only
         // when it actually changed (a click-away commit shouldn't PATCH).
@@ -1739,7 +1905,7 @@ export function SheetGrid({
         moveTo(editing.r, editing.c - 1);
       }
     },
-    [editing, draftStart, rows, onCommittedEdit, setDraftCell, moveTo, pushStep],
+    [editing, draftStart, rows, onCommittedEdit, setDraftCell, moveTo, pushStep, flash],
   );
 
   /** Commit whatever is currently typed in the editor. */
@@ -1812,7 +1978,6 @@ export function SheetGrid({
    * Landing on a cell never opens the list by itself — like Excel, the list
    * waits for the user to ask for it, so arrowing across a row stays quiet.
    */
-  const pendingOpenRef = useRef<CellPos | null>(null);
   const openDropdown = useCallback(
     (r: number, c: number) => {
       if (editing) {
@@ -1910,6 +2075,12 @@ export function SheetGrid({
       flushRef.current = null;
     };
   }, [flushRef, editing, commitEdit, draftStart]);
+
+  useLayoutEffect(() => {
+    if (!editingDraftRef) return;
+    editingDraftRef.current =
+      editing && editing.r >= draftStart ? editing.r - draftStart : null;
+  }, [editingDraftRef, editing, draftStart]);
 
   // ---- Google Sheets' keys ----
 
@@ -2034,18 +2205,10 @@ export function SheetGrid({
       } else if ((k === "y" && plain) || (k === "z" && e.shiftKey && !e.altKey)) {
         stepHistory("redo");
       } else if ((k === "a" && plain) || (k === " " && e.shiftKey && !e.altKey)) {
-        if (nRows) {
-          setHeldRanges([]);
-          setSel({ r: 0, c: 0 });
-          setExt({ r: nRows - 1, c: Math.max(nCols, entryColumns.length) - 1 });
-        }
+        if (!reachFor("all")) selectRows(false);
       } else if (k === " " && plain) {
         // Ctrl+Space: the whole column(s) under the selection.
-        if (sel && nRows) {
-          setHeldRanges([]);
-          setSel({ r: 0, c: Math.min(sel.c, (ext ?? sel).c) });
-          setExt({ r: nRows - 1, c: Math.max(sel.c, (ext ?? sel).c) });
-        }
+        if (sel && !reachFor("column")) selectRows(true);
       } else if (k === "d" && plain) {
         fillDown();
       } else if (k === "r" && plain) {
@@ -2079,7 +2242,7 @@ export function SheetGrid({
       return true;
     },
     [
-      sel, ext, bounds, nRows, nCols, entryColumns.length, startEdit, stepHistory,
+      sel, bounds, startEdit, stepHistory, reachFor, selectRows,
       fillDown, fillRight, fillSelection, cellValue, revealCell, insertDraftRows,
       deleteDraftRows, moveTo, lastDataRow, colsFor,
     ],
@@ -2101,6 +2264,7 @@ export function SheetGrid({
     (e: React.KeyboardEvent) => {
       if (editing) return; // the editor input owns the keyboard
       const mod = e.ctrlKey || e.metaKey;
+      if (!["Control", "Meta", "Shift", "Alt"].includes(e.key)) setReach(null);
 
       if (mod && handleSheetsChord(e)) return;
       /**
@@ -2151,7 +2315,7 @@ export function SheetGrid({
           tabOriginRef.current = null;
           if (mod) {
             const at = e.shiftKey ? (ext ?? sel) : sel;
-            moveTo(0, at.c, e.shiftKey);
+            if (!reachFor("top", e.shiftKey)) moveTo(0, at.c, e.shiftKey);
           } else if (e.shiftKey) moveTo((ext ?? sel).r - 1, (ext ?? sel).c, true);
           else moveTo(sel.r - 1, sel.c);
           break;
@@ -2251,7 +2415,7 @@ export function SheetGrid({
       }
     },
     [
-      editing, sel, ext, bounds, nRows, nCols, draftStart, readOnly,
+      editing, sel, ext, bounds, nRows, nCols, draftStart, readOnly, reachFor,
       moveTo, startEdit, clearDraftRange, flash,
       isDropdownCell, openDropdown, isEditableCell,
       handleSheetsChord, edgeCol, screenCol, entryColumns.length,
@@ -2263,6 +2427,7 @@ export function SheetGrid({
   const onCellMouseDown = useCallback(
     (r: number, c: number, shift: boolean, mod: boolean) => {
       if (editing) commitEdit("none");
+      setReach(null);
       tabOriginRef.current = null;
       draggingRef.current = true;
       if (shift && sel) {
@@ -2351,7 +2516,8 @@ export function SheetGrid({
     if (focusKey === undefined) return;
     const t = setTimeout(() => {
       if (rows.length > 0) {
-        moveTo(rows.length - 1, 0);
+        // A list paged from the bottom runs newest first, so its newest is row 1.
+        moveTo(onLoadMore ? 0 : rows.length - 1, 0);
       } else {
         const c = columns.findIndex((col) => col.entry);
         moveTo(draftStart, Math.max(0, c));
@@ -2440,10 +2606,10 @@ export function SheetGrid({
 
   const address = useMemo(() => {
     if (!sel) return "";
-    const a = `${colLetter(sel.c)}${sel.r + 1}`;
+    const a = `${colLetter(sel.c)}${olderCount + sel.r + 1}`;
     if (!ext || (ext.r === sel.r && ext.c === sel.c)) return a;
-    return `${a}:${colLetter(ext.c)}${ext.r + 1}`;
-  }, [sel, ext]);
+    return `${a}:${colLetter(ext.c)}${olderCount + ext.r + 1}`;
+  }, [sel, ext, olderCount]);
 
   const editorProps: EditorProps | null = editing
     ? {
@@ -2605,13 +2771,13 @@ export function SheetGrid({
                 </td>
               </tr>
             )}
-            {hiddenAbove > 0 && (
+            {(hiddenAbove > 0 || askOlder) && (
               <tr ref={topSentinelRef} className="h-7">
                 <td
                   colSpan={nCols + 2}
                   className="select-none border-b border-border bg-muted/40 px-2 text-center text-[11px] text-muted-foreground"
                 >
-                  Loading earlier rows… ({hiddenAbove.toLocaleString()} above)
+                  Loading earlier rows… ({(hiddenAbove + olderCount).toLocaleString()} above)
                 </td>
               </tr>
             )}
@@ -2621,7 +2787,7 @@ export function SheetGrid({
               <GridRow
                 key={row.id}
                 rIdx={r}
-                gutter={String(r + 1)}
+                gutter={String(olderCount + r + 1)}
                 marker={null}
                 flag={row.flag}
                 cells={row.cells}
@@ -2733,7 +2899,7 @@ export function SheetGrid({
                     <GridRow
                       key={`draft-${i}`}
                       rIdx={r}
-                      gutter={String(r + 1)}
+                      gutter={String(olderCount + r + 1)}
                       gutterTitle={status.state === "error" ? status.message : undefined}
                       marker={
                         status.state === "ready"

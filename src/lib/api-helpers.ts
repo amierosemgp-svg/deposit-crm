@@ -10,6 +10,7 @@ import {
   gameTransfers,
   settings,
   transactions,
+  users,
 } from "@/db/schema";
 import { AuthError, type AuthedUser } from "./auth";
 import {
@@ -35,6 +36,33 @@ export function isUniqueViolation(e: unknown): boolean {
     codeOf(e) === "23505" ||
     codeOf((e as { cause?: unknown } | null | undefined)?.cause) === "23505"
   );
+}
+
+/**
+ * Refuse unless this user may delete a row someone recorded by hand: whoever
+ * recorded it, an admin of the row's group, or the leader who runs the
+ * recorder's CS desk.
+ *
+ * `inScope` is whether the row itself belongs to the admin or leader. It is not
+ * asked of CS: a desk works every casino of its company, so its being theirs
+ * doesn't make each row it keyed theirs. Inside a transaction pass it as `on`.
+ */
+export async function assertMayRemove(
+  user: AuthedUser,
+  recordedByUserId: number | null,
+  inScope: boolean,
+  on: Pick<typeof db, "select"> = db,
+): Promise<void> {
+  if (recordedByUserId === user.user_id || (user.role === "super_admin" && inScope)) return;
+  if (user.role === "company_leader" && inScope && recordedByUserId !== null) {
+    const [desk] = await on
+      .select({ casino: entities.parent_entity_id })
+      .from(users)
+      .innerJoin(entities, eq(entities.entity_id, users.entity_id))
+      .where(and(eq(users.user_id, recordedByUserId), eq(users.role, "cs_agent")));
+    if (desk?.casino && user.companyIds?.includes(desk.casino)) return;
+  }
+  throw new AuthError(403, "Only the person who recorded it, their leader, or an admin can remove it");
 }
 
 /** SQL filter for deposit visibility under the user's scope. */

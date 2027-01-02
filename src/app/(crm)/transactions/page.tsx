@@ -12,9 +12,18 @@
  * the keyboard model.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { applyDepositPatch, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { isCreditIn } from "@/lib/credit-in";
+import { withHolder } from "@/lib/payout-account";
+import { applyDepositPatch, POLL_MS, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
 import { bonusOn } from "@/lib/bonus-math";
+import { restoreDrafts } from "@/lib/sheet-rows";
+import {
+  FULL_EVERY_BEATS,
+  MAX_SEARCH_ROWS,
+  useSheetRows,
+} from "@/lib/use-sheet-rows";
 import { canActOnClaim } from "@/lib/claims";
 import { formatClock, formatRelative, formatRM } from "@/lib/format";
 import { byBankOrder } from "@/lib/bank-order";
@@ -98,6 +107,13 @@ import {
 import type { RebateLiveStatus, RebatePayoutLedgerRow } from "@/lib/rebates";
 import { byInstant, inRange } from "@/lib/date-range";
 import { DateRangeControl, useDateRange } from "@/components/date-range-control";
+import {
+  dropStaleMembers,
+  fillFromLogin,
+  loginsToLookUp,
+  matchRow,
+} from "@/lib/member-by-login";
+import { currentGameAccount, linkGameAccount } from "@/lib/game-account-order";
 
 /** Ids, per sheet, of the rows a live staff penalty names. */
 type StaffErrorFlags = { deposit: Set<number>; withdrawal: Set<number>; free_credit: Set<number> };
@@ -388,38 +404,9 @@ function transferTone(s: GameTransfer["status"]): SheetRow["tone"] {
   return "default";
 }
 
-/** Stamp on a range row edited in place — see patchRangeRow. */
-const EDITED_AT = "__edited_at";
 function rowKey(r: unknown): unknown {
   const o = r as Record<string, unknown>;
   return o.deposit_id ?? o.withdrawal_id ?? r;
-}
-
-/** Range rows per request, and the most one range will hold. */
-const PAGE_ROWS = 2000;
-const MAX_RANGE_ROWS = 20_000;
-/** The newest rows the 10s heartbeat re-reads. */
-const HEAD_ROWS = 300;
-/** Every 30th beat (5 minutes) re-reads the whole range instead. */
-const FULL_EVERY_BEATS = 30;
-
-/** A range row's id, whichever sheet it is from. */
-function sheetRowKey(r: unknown): unknown {
-  const o = r as Record<string, unknown>;
-  return (
-    o.deposit_id ?? o.withdrawal_id ?? o.transfer_id ?? o.transaction_id ?? o.cash_out_id ?? o.expense_id ?? r
-  );
-}
-
-/** The column each sheet is ordered by, newest first (see /api/worksheet/rows). */
-const SHEET_ORDER_COLUMN: Partial<Record<TabKey, string>> = {
-  deposit: "deposit_date",
-  leaderwithdrawal: "occurred_at",
-  expense: "expense_date",
-};
-function sheetRowAt(which: TabKey, r: unknown): number {
-  const v = (r as Record<string, unknown>)[SHEET_ORDER_COLUMN[which] ?? "created_at"];
-  return typeof v === "string" ? Date.parse(v) : 0;
 }
 
 function gameUsername(p: Player | undefined, game: string | null | undefined): string {
@@ -653,6 +640,8 @@ export default function TransactionsPage() {
   const deleteExpense = useStore((s) => s.deleteExpense);
   const hydratePlayers = useStore((s) => s.hydratePlayers);
   const searchPlayers = useStore((s) => s.searchPlayers);
+  const playersByCode = useStore((s) => s.playersByCode);
+  const playersByLogin = useStore((s) => s.playersByLogin);
   const deleteDeposit = useStore((s) => s.deleteDeposit);
   const deleteWithdrawal = useStore((s) => s.deleteWithdrawal);
   const deleteFreeCredit = useStore((s) => s.deleteFreeCredit);
@@ -800,7 +789,7 @@ export default function TransactionsPage() {
    * Deposits and withdrawals for the range on screen.
    *
    * /api/state sends a fixed slice — the newest 500 — because it is one payload
-   * polled every ten seconds by every open tab. At this house's volume that
+   * polled every minute by every open tab. At this house's volume that
    * reached back four days, so opening the month showed a fortnight of nothing
    * while the rows sat in the database. This asks for the period instead, and
    * carries the totals for the whole of it, not just the page.
@@ -808,156 +797,24 @@ export default function TransactionsPage() {
    * Falls back to the store's slice until the first response lands, so the
    * sheet is never empty while it loads.
    */
-  const [rangeRows, setRangeRows] = useState<
-    Partial<
-      Record<
-        TabKey,
-        {
-          rows: unknown[];
-          totals: { rows: number; amount: number };
-          /** Which range and company these rows are for. */
-          range?: string;
-          /** False while the later pages of a range are still coming. */
-          complete?: boolean;
-        }
-      >
-    >
-  >({});
-  /**
-   * An in-place edit on a range row. The row is stamped with when, so a range
-   * fetch that set off before the edit doesn't land the old row back over it —
-   * the next poll brings the saved state.
-   */
-  const patchRangeRow = useCallback(
-    <T,>(which: TabKey, match: (row: T) => boolean, fn: (row: T) => T) => {
-      const at = Date.now();
-      setRangeRows((prev) => {
-        const sheet = prev[which];
-        if (!sheet) return prev;
-        return {
-          ...prev,
-          [which]: {
-            ...sheet,
-            rows: sheet.rows.map((r) => (match(r as T) ? { ...fn(r as T), [EDITED_AT]: at } : r)),
-          },
-        };
-      });
-    },
-    [],
-  );
-  const loadRangeRows = useCallback(
-    /** Resolves false when a full load could not fetch its range. */
-    async (which: TabKey, mode: "full" | "head" = "full", signal?: AbortSignal): Promise<boolean> => {
-      const startedAt = Date.now();
-      // Which range these rows are for. A load for a range no longer on
-      // screen is aborted by the effect that started it.
-      const rangeKey = `${range.from}|${range.to}|${selectedCompanyId}`;
-      const query = (limit: number, offset: number, totals: boolean) => {
-        const qs = new URLSearchParams({ sheet: which, limit: String(limit), offset: String(offset) });
-        if (!totals) qs.set("totals", "0");
-        if (range.from) qs.set("from", range.from);
-        if (range.to) qs.set("to", range.to);
-        if (selectedCompanyId != null) qs.set("company", String(selectedCompanyId));
-        return `/api/worksheet/rows?${qs}`;
-      };
-      type Page = { rows?: unknown[]; totals?: { rows: number; amount: number } };
-      const get = async (url: string): Promise<Page | null> => {
-        const res = await fetch(url, { signal });
-        return res.ok ? ((await res.json()) as Page) : null;
-      };
-      // Keep any row edited here while this fetch was in flight.
-      const keepEdits = (prevRows: unknown[], rows: unknown[]) => {
-        const edited = new Map<unknown, unknown>();
-        for (const r of prevRows) {
-          const at = (r as Record<string, unknown>)[EDITED_AT];
-          if (typeof at === "number" && at >= startedAt) edited.set(sheetRowKey(r), r);
-        }
-        return edited.size ? rows.map((r) => edited.get(sheetRowKey(r)) ?? r) : rows;
-      };
-
-      try {
-        /**
-         * The heartbeat: only the newest rows, laid over what is on screen.
-         *
-         * It used to re-read the whole range every ten seconds — a month here
-         * is 16,000 deposits, 16 MB, eight requests one after another. What a
-         * colleague just keyed or touched is at the top; anything older is
-         * picked up by the next full load (a save, a delete, the range moving,
-         * or every few minutes).
-         */
-        if (mode === "head") {
-          const data = await get(query(HEAD_ROWS, 0, true));
-          if (!data) return true;
-          const head = data.rows ?? [];
-          setRangeRows((prev) => {
-            const sheet = prev[which];
-            if (!sheet || sheet.range !== rangeKey) return prev;
-            let rows = head;
-            if (head.length >= HEAD_ROWS) {
-              // Below the oldest row the head reached, the rows on screen stand.
-              const floor = sheetRowAt(which, head[head.length - 1]);
-              const inHead = new Set(head.map(sheetRowKey));
-              rows = head.concat(
-                sheet.rows.filter((r) => !inHead.has(sheetRowKey(r)) && sheetRowAt(which, r) <= floor),
-              );
-            }
-            return {
-              ...prev,
-              [which]: { ...sheet, rows: keepEdits(sheet.rows, rows), totals: data.totals ?? sheet.totals },
-            };
-          });
-          return true;
-        }
-
-        /**
-         * The whole range: the first page drawn as soon as it lands, the rest
-         * fetched side by side and drawn once. One request returns at most
-         * PAGE rows; the ceiling stops a year-wide filter from pulling
-         * everything ever recorded.
-         */
-        const first = await get(query(PAGE_ROWS, 0, true));
-        if (!first) return false;
-        const totals = first.totals ?? { rows: first.rows?.length ?? 0, amount: 0 };
-        const land = (rows: unknown[], partial: boolean) =>
-          setRangeRows((prev) => {
-            // A reload of the range already on screen draws once, at the end:
-            // the first page alone would shrink the sheet under the reader.
-            if (partial && prev[which]?.range === rangeKey) return prev;
-            return {
-              ...prev,
-              [which]: {
-                rows: keepEdits(prev[which]?.rows ?? [], rows),
-                totals,
-                range: rangeKey,
-                complete: !partial,
-              },
-            };
-          });
-        const firstRows = first.rows ?? [];
-        const complete = firstRows.length < PAGE_ROWS;
-        land(firstRows, !complete);
-        if (complete) return true;
-
-        const pages = Math.ceil(Math.min(totals.rows, MAX_RANGE_ROWS) / PAGE_ROWS);
-        const offsets = Array.from({ length: pages - 1 }, (_, i) => (i + 1) * PAGE_ROWS);
-        const rest: unknown[][] = [];
-        const worker = async () => {
-          for (let o = offsets.shift(); o !== undefined; o = offsets.shift()) {
-            const page = await get(query(PAGE_ROWS, o, false));
-            if (!page) throw new Error("page failed");
-            rest[o / PAGE_ROWS - 1] = page.rows ?? [];
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(4, offsets.length) }, worker));
-        land(firstRows.concat(...rest), false);
-        return true;
-      } catch {
-        // Keep whatever is on screen; the next refresh or poll retries.
-        return signal?.aborted ?? false;
-      }
-    },
-    [range.from, range.to, selectedCompanyId],
-  );
+  /** A picked leader's casinos, for the server to narrow by; null when none is. */
+  const leaderCasinoIds =
+    selectedCompanyId === null && selectedLeaderId !== null
+      ? companies
+          .filter((c) => c.leader_entity_id === selectedLeaderId)
+          .map((c) => c.company_id)
+          .join(",")
+      : null;
+  const {
+    rangeKey,
+    rangeRows,
+    patchRangeRow,
+    loadRangeRows,
+    reloadRows,
+    loadOlderRows,
+    olderFor,
+    newestRowId,
+  } = useSheetRows<TabKey>(range, selectedCompanyId, leaderCasinoIds);
   /**
    * Pull in the members on the rows we just drew.
    *
@@ -1000,33 +857,39 @@ export default function TransactionsPage() {
       });
     };
     full();
-    // The store polls /api/state every 10s; these rows no longer come from it,
+    // The store polls /api/state each minute; these rows no longer come from it,
     // so they need their own heartbeat or a colleague's entry never shows up.
-    // The newest rows every beat, the whole range every few minutes.
+    // The newest rows every beat, everything loaded every few minutes.
     let beat = 0;
+    const tick = () => {
+      if (!landed) full();
+      else void loadRangeRows(tab, "head", abort.signal);
+    };
     const timer = setInterval(() => {
       beat++;
-      if (!landed || beat % FULL_EVERY_BEATS === 0) full();
-      else void loadRangeRows(tab, "head", abort.signal);
-    }, 10_000);
+      if (beat % FULL_EVERY_BEATS === 0) full();
+      else tick();
+    }, POLL_MS);
+    // Coming back to the tab reads at once, as the store does.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") tick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
       abort.abort();
     };
   }, [tab, loadRangeRows, RANGE_SHEETS]);
 
   /**
    * Whether the sheet on screen is still waiting for its rows — a new casino
-   * or period picked, or the rest of a long range still coming. Claims are in
+   * or period picked. Claims are in
    * RANGE_SHEETS but not served by /api/worksheet/rows, so they never wait.
    */
   const shownRange = rangeRows[tab];
   const rowsLoading =
-    RANGE_SHEETS.includes(tab) &&
-    tab !== "claim" &&
-    shownRange?.range !== `${range.from}|${range.to}|${selectedCompanyId}`;
-  const rowsLoadingMore = !rowsLoading && shownRange?.complete === false;
-
+    RANGE_SHEETS.includes(tab) && tab !== "claim" && shownRange?.range !== rangeKey;
   /**
    * What each sheet draws: the range fetch once it lands, the store's slice
    * until then, so the sheet is never blank while it loads.
@@ -1064,6 +927,28 @@ export default function TransactionsPage() {
   const [rebateWindowFilter, setRebateWindowFilter] = useState<string>("all");
   const [generatingRebate, setGeneratingRebate] = useState(false);
   const [search, setSearch] = useState("");
+  /**
+   * Older rows of this range that haven't been fetched, and whether the reader
+   * is filtering — a search or a status pill reads the cells as drawn (names,
+   * account labels), so it needs every row here before its answer is complete.
+   */
+  const olderCount =
+    rowsLoading || !shownRange || shownRange.cursor === null
+      ? 0
+      : Math.max(1, shownRange.totals.rows - shownRange.rows.length);
+  const narrowed = search.trim() !== "" || statusFilters.size > 0;
+  const searchCapped =
+    narrowed && olderCount > 0 && (shownRange?.rows.length ?? 0) >= MAX_SEARCH_ROWS;
+  const loadingOlder = olderFor === `${tab}|${rangeKey}`;
+  const rowsLoadingMore = !searchCapped && (loadingOlder || (narrowed && olderCount > 0));
+  useEffect(() => {
+    if (!narrowed || !olderCount || searchCapped || loadingOlder) return;
+    // A moment's wait: a search typed and cleared shouldn't fetch a month.
+    const t = setTimeout(() => void loadOlderRows(tab, true), 300);
+    return () => clearTimeout(t);
+  }, [narrowed, olderCount, searchCapped, loadingOlder, loadOlderRows, tab]);
+  const onLoadOlder = useCallback(() => void loadOlderRows(tab, false), [loadOlderRows, tab]);
+  const onLoadAll = useCallback(() => loadOlderRows(tab, true), [loadOlderRows, tab]);
   const [saving, setSaving] = useState(false);
   /**
    * The save lock itself. `saving` only takes effect on the next render, so
@@ -1123,7 +1008,7 @@ export default function TransactionsPage() {
     setPenaltyPrefill(null);
     setStatusFilters(new Set());
     setSelectedIds([]);
-  }, []);
+  }, [setTab, setStaffTab, setPenaltyPrefill]);
 
   // ---- columns (sheet order, workbook labels) ----
 
@@ -1473,9 +1358,9 @@ export default function TransactionsPage() {
         bank: { label: "Bank", width: 110, entry: true, options: banks, dropdown: true, placeholder: "bank" },
         account: { label: "Bank Account", width: 150, entry: true, dropdown: true, placeholder: "account no." },
         // Whose account the money is going to. Withdrawals don't store a
-        // holder, so it's read off the player's saved accounts — derived,
-        // and there to be checked against the payout before it's sent.
-        holder: { label: "Account Holder", width: 160 },
+        // holder: it fills from the player's saved accounts, and a name typed
+        // here is saved to them along with the withdrawal.
+        holder: { label: "Account Holder", width: 160, entry: true, placeholder: "account holder" },
         // Which of OUR accounts the money leaves. The three columns before it
         // are the player's — where the payout goes — and none of them says
         // what to deduct, so a paid withdrawal moved no balance at all.
@@ -1613,15 +1498,35 @@ export default function TransactionsPage() {
   const [commitErrors, setCommitErrors] = useState<Map<string, string>>(new Map());
 
   const drafts = draftsByTab[tab];
-  const draftsRaw = drafts;
+  /** The entry rows as last drawn, for a save that has been waiting on the network. */
+  const draftsRef = useRef(draftsByTab);
+  useLayoutEffect(() => {
+    draftsRef.current = draftsByTab;
+  }, [draftsByTab]);
+  /** Entry rows under the grid's selection, by index. */
+  const selectedDraftsRef = useRef<number[]>([]);
+  /** The entry row being typed in, if any. */
+  const editingDraftRef = useRef<number | null>(null);
+  const onSelectedDraftsChange = useCallback((indices: number[]) => {
+    selectedDraftsRef.current = indices;
+  }, []);
 
   // ---- lookups ----
 
   const playerByCode = useMemo(() => {
+    // Casinos reuse codes, and the cache holds whoever was looked at. Members
+    // of the casino on screen go in last, so theirs is the one a code means.
     const m = new Map<string, Player>();
-    for (const p of players) m.set(p.username.trim().toLowerCase(), p);
+    for (const inScope of [false, true]) {
+      for (const p of players) {
+        if (companyInScope(p.company_entity_id) === inScope) {
+          m.set(p.username.trim().toLowerCase(), p);
+        }
+      }
+    }
     return m;
-  }, [players]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [players, companyInScope, selectedCompanyId, selectedLeaderId]);
 
   /**
    * Product name → catalogue name, including the operator's own spellings.
@@ -1737,13 +1642,13 @@ export default function TransactionsPage() {
    * actually changing, so clearing an auto-filled cell doesn't re-fill it.
    */
   const enrichMemberChanges = useCallback(
-    (prev: string[][], next: string[][]): string[][] => {
+    (prev: string[][], next: string[][], known?: Map<string, Player>): string[][] => {
       const memberCol = (COL[tab] as Record<string, number | undefined>).member;
       if (memberCol === undefined) return next; // no player on this sheet
       return next.map((row, i) => {
         const member = row[memberCol]?.trim().toLowerCase() ?? "";
         const prevMember = prev[i]?.[memberCol]?.trim().toLowerCase() ?? "";
-        const pl = member ? playerByCode.get(member) : undefined;
+        const pl = member ? (known?.get(member) ?? playerByCode.get(member)) : undefined;
         if (!pl) return row;
         const out = [...row];
         /**
@@ -1775,8 +1680,18 @@ export default function TransactionsPage() {
           // Keep a login the player really holds on the new game, and keep
           // anything typed that the record doesn't recognise at all.
           if (login && (isOf(game) || !isOf(prevGame))) continue;
-          const acct = accounts.find((a) => a.game_name.toLowerCase() === game);
-          const next = acct?.game_username ?? "";
+          let onGame = accounts.filter((a) => a.game_name.toLowerCase() === game);
+          // A transfer within one game goes to the member's other login. With
+          // more than one other, CS picks — a guess could be the wrong wallet.
+          if (tab === "transfer" && pair.gameCol === COL.transfer.to) {
+            const c = COL.transfer;
+            const from = out[c.username]?.trim().toLowerCase() ?? "";
+            if (game && game === (out[c.from]?.trim().toLowerCase() ?? "")) {
+              onGame = onGame.filter((a) => a.game_username.toLowerCase() !== from);
+              if (onGame.length > 1) onGame = [];
+            }
+          }
+          const next = onGame[0]?.game_username ?? "";
           if (next !== (out[pair.userCol] ?? "")) {
             out[pair.userCol] = next;
             touched = true;
@@ -1785,9 +1700,10 @@ export default function TransactionsPage() {
         /**
          * Keep the payout cells telling one story.
          *
-         * Holder is derived, never typed, so it re-reads off the player's
-         * saved accounts whenever the bank or the number changes — it can't
-         * sit stale beside a different account. And the two identifying cells
+         * Holder re-reads off the player's saved accounts whenever the bank
+         * or the number changes — it can't sit stale beside a different
+         * account. Only a name CS typed stays, on a number not on file. And
+         * the two identifying cells
          * follow each other: a number identifies an account outright, so the
          * bank follows it; a bank with a single account on file brings its
          * number along. The row must never name one bank and another bank's
@@ -1800,6 +1716,15 @@ export default function TransactionsPage() {
           const bankBefore = prev[i]?.[c.bank]?.trim() ?? "";
           const acctBefore = prev[i]?.[c.account]?.trim() ?? "";
           const accounts = pl.bank_accounts ?? [];
+          const holderNow = out[c.holder]?.trim() ?? "";
+          // Typed or pasted, rather than filled in for the account before this.
+          const typedHolder =
+            holderNow !== (prev[i]?.[c.holder]?.trim() ?? "") ||
+            !accounts.some(
+              (b) => b.account_number.trim() === acctBefore && b.account_holder.trim() === holderNow,
+            )
+              ? holderNow
+              : "";
 
           if (acctNow !== acctBefore) {
             const match = accounts.find((b) => b.account_number.trim() === acctNow);
@@ -1807,9 +1732,8 @@ export default function TransactionsPage() {
               out[c.bank] = match.bank_name;
               out[c.holder] = match.account_holder;
             } else {
-              // A number that isn't on file — a one-off payout. Nothing to
-              // vouch for the holder, so say nothing rather than guess.
-              out[c.holder] = "";
+              // A number that isn't on file: only CS can say whose it is.
+              out[c.holder] = typedHolder;
             }
             touched = true;
           } else if (bankNow !== bankBefore) {
@@ -1823,7 +1747,8 @@ export default function TransactionsPage() {
               // Several accounts at that bank, or none on file: the number is
               // CS's to pick, and it's left alone rather than guessed at.
               out[c.holder] =
-                atBank.find((b) => b.account_number.trim() === acctNow)?.account_holder ?? "";
+                accounts.find((b) => b.account_number.trim() === acctNow)?.account_holder ??
+                typedHolder;
             }
             touched = true;
           }
@@ -1839,6 +1764,19 @@ export default function TransactionsPage() {
          */
         const prevPl = prevMember ? playerByCode.get(prevMember) : undefined;
         if (prevPl && prevPl.player_id !== pl.player_id) {
+          // The payout account too: saved with this row, the last member's
+          // account and name would go onto this member's record.
+          if (tab === "withdrawal") {
+            const c = COL.withdrawal;
+            const number = out[c.account]?.trim() ?? "";
+            const has = (who: typeof pl) =>
+              (who.bank_accounts ?? []).some((b) => b.account_number.trim() === number);
+            if (number && has(prevPl) && !has(pl)) {
+              out[c.bank] = "";
+              out[c.account] = "";
+              out[c.holder] = "";
+            }
+          }
           const held = (
             who: typeof pl,
             game: string,
@@ -1862,11 +1800,10 @@ export default function TransactionsPage() {
         const fill = (idx: number, val: string | undefined | null) => {
           if (val && !out[idx]?.trim()) out[idx] = val;
         };
-        // "Last added" = the tail of the list; accounts are appended as CS
-        // links them, so the tail is the one the player is currently on.
-        const lastGame = pl.game_accounts?.length
-          ? pl.game_accounts[pl.game_accounts.length - 1]
-          : undefined;
+        // The game last linked, on its current login. Not simply the tail of
+        // the list: a game's older logins sit after the one in use.
+        const lastGame = currentGameAccount(pl.game_accounts);
+        // Bank accounts are appended as CS links them, so the tail is the latest.
         const lastBank = pl.bank_accounts?.length
           ? pl.bank_accounts[pl.bank_accounts.length - 1]
           : undefined;
@@ -1878,9 +1815,20 @@ export default function TransactionsPage() {
           const c = COL.withdrawal;
           fill(c.username, lastGame?.game_username);
           fill(c.product, lastGame?.game_name);
-          fill(c.bank, lastBank?.bank_name);
-          fill(c.account, lastBank?.account_number);
-          fill(c.holder, lastBank?.account_holder);
+          // One account, whole: a number already typed is not the last one's.
+          const number = out[c.account]?.trim();
+          const bank = out[c.bank]?.trim().toLowerCase();
+          // Nor is it, when the bank or name already typed is a different one.
+          const name = out[c.holder]?.trim();
+          const payTo = number
+            ? pl.bank_accounts?.find((b) => b.account_number.trim() === number)
+            : (!bank || bank === lastBank?.bank_name.trim().toLowerCase()) &&
+                (!name || name === lastBank?.account_holder.trim())
+              ? lastBank
+              : undefined;
+          fill(c.bank, payTo?.bank_name);
+          fill(c.account, payTo?.account_number);
+          fill(c.holder, payTo?.account_holder);
         } else if (tab === "freecredit") {
           const c = COL.freecredit;
           fill(c.username, lastGame?.game_username);
@@ -1896,14 +1844,131 @@ export default function TransactionsPage() {
     [tab, playerByCode],
   );
 
-  const onDraftsChange = useCallback(
-    (next: string[][]) =>
+  /** Login (lower case) → the member it filled in, so a corrected login can take them back out. */
+  const filledByLogin = useRef(new Map<string, Player>());
+  /** Entry rows completed from a lookup → the rows before it, for the grid's undo. */
+  const [filledFrom] = useState(() => new WeakMap<string[][], string[][]>());
+
+  /**
+   * Member Code from a game login: the way in when CS has the ID off a slip
+   * but not the code. Only a blank member cell is filled, and only when one
+   * member in scope holds the login.
+   */
+  const fillMembersByLogin = useCallback(
+    async (logins: string[]) => {
+      const memberCol = (COL[tab] as Record<string, number | undefined>).member;
+      if (memberCol === undefined || !logins.length) return;
+      const pairs = LOGIN_PAIRS[tab];
+      const reply = await playersByLogin(logins, { companyId: selectedCompanyId });
+      if (!reply) {
+        toast.error("Could not look up the game ID", {
+          description: "Fill Member Code by hand, or enter the game ID again.",
+        });
+        return;
+      }
+      const found = reply.players.filter((p) => companyInScope(p.company_entity_id));
+      /** Codes that mean different people in the casinos on screen. */
+      const codeCount = new Map<string, number>();
+      for (const s of reply.sameCode) {
+        if (companyInScope(s.company_entity_id)) {
+          codeCount.set(s.code, (codeCount.get(s.code) ?? 0) + 1);
+        }
+      }
+      const codeClash = (p: Player) => (codeCount.get(p.username.trim().toLowerCase()) ?? 0) > 1;
+      const asked = new Set(logins.map((l) => l.toLowerCase()));
+      const canonical = (g: string) => gameByName.get(g.trim().toLowerCase()) ?? g;
+      const waiting = (row: string[]) =>
+        !row[memberCol]?.trim() &&
+        pairs.some((p) => asked.has(row[p.userCol]?.trim().toLowerCase() ?? ""));
+      const known = new Map(found.map((p) => [p.username.trim().toLowerCase(), p]));
+
+      // Said once per login, off the rows as they stand now.
+      const unknown = new Set<string>();
+      const shared = new Set<string>();
+      const clash = new Set<string>();
+      for (const row of draftsRef.current[tab]) {
+        if (!waiting(row)) continue;
+        const ids = pairs.map((p) => row[p.userCol]?.trim()).filter(Boolean);
+        const m = matchRow(row, pairs, found, canonical);
+        if (m.kind === "none") unknown.add(ids.join(" + "));
+        else if (m.kind === "several") {
+          shared.add(`${ids.join(" + ")}: ${m.players.map((p) => p.username).join(", ")}`);
+        } else if (codeClash(m.player)) {
+          clash.add(
+            `${ids.join(" + ")}: ${m.player.username}, ${companyNameById.get(m.player.company_entity_id) ?? ""}`,
+          );
+        } else {
+          for (const id of ids) filledByLogin.current.set(id.toLowerCase(), m.player);
+        }
+      }
+      const some = (s: Set<string>) =>
+        [...s].slice(0, 5).join("\n") + (s.size > 5 ? `\nand ${s.size - 5} more` : "");
+      if (shared.size) {
+        toast.warning("More than one member has this game ID. Pick the Member Code.", {
+          description: some(shared),
+          duration: 15_000,
+        });
+      }
+      if (clash.size) {
+        toast.warning("Two casinos use this Member Code. Choose the casino at the top first.", {
+          description: some(clash),
+          duration: 15_000,
+        });
+      }
+      if (unknown.size) {
+        toast.warning("No member has this game ID", { description: some(unknown), duration: 10_000 });
+      }
+
       setDraftsByTab((prev) => {
-        let processed = enrichMemberChanges(prev[tab], next);
+        const unsure = new Map<number, number[]>();
+        const filled = prev[tab].map((row, i) => {
+          if (!waiting(row)) return row;
+          const m = matchRow(row, pairs, found, canonical);
+          if (m.kind !== "one" || codeClash(m.player)) return row;
+          const f = fillFromLogin(row, memberCol, pairs, m.player);
+          unsure.set(i, f.unsure);
+          return f.row;
+        });
+        if (!unsure.size) return prev;
+        let processed = enrichMemberChanges(prev[tab], filled, known).map((row, i) => {
+          // On several of their games: which one is CS's to say.
+          const blank = unsure.get(i);
+          return blank?.length ? row.map((v, c) => (blank.includes(c) ? "" : v)) : row;
+        });
+        if (tab === "deposit") processed = computeDepositDerived(processed);
+        const done = padDrafts(processed, tab);
+        filledFrom.set(done, prev[tab]);
+        return { ...prev, [tab]: done };
+      });
+    },
+    [tab, playersByLogin, selectedCompanyId, companyInScope, companyNameById, gameByName,
+     enrichMemberChanges, filledFrom],
+  );
+
+  const onDraftsChange = useCallback(
+    (next: string[][]) => {
+      const memberCol = (COL[tab] as Record<string, number | undefined>).member;
+      const before = draftsRef.current[tab];
+      let rows = next;
+      let logins: string[] = [];
+      if (memberCol !== undefined && LOGIN_PAIRS[tab].length) {
+        const payout =
+          tab === "withdrawal"
+            ? [COL.withdrawal.bank, COL.withdrawal.account, COL.withdrawal.holder]
+            : [];
+        rows = dropStaleMembers(
+          before, next, memberCol, LOGIN_PAIRS[tab], payout, filledByLogin.current,
+        );
+        logins = loginsToLookUp(before, rows, memberCol, LOGIN_PAIRS[tab]);
+      }
+      setDraftsByTab((prev) => {
+        let processed = enrichMemberChanges(prev[tab], rows);
         if (tab === "deposit") processed = computeDepositDerived(processed);
         return { ...prev, [tab]: padDrafts(processed, tab) };
-      }),
-    [tab, enrichMemberChanges],
+      });
+      if (logins.length) void fillMembersByLogin(logins);
+    },
+    [tab, enrichMemberChanges, fillMembersByLogin],
   );
 
 
@@ -2339,8 +2404,18 @@ export default function TransactionsPage() {
    * skipped rebate, so they are counted apart rather than added in. A settled
    * claim is still money, so claims keep their muted rows.
    */
+  const wholeRange = olderCount > 0 && !narrowed ? shownRange?.totals : undefined;
+  const rowCount = wholeRange?.rows ?? rows.length;
   const rowSums = useMemo(() => {
     const keys: string[] = tab === "deposit" ? ["amount", "bonus", "total"] : ["amount"];
+    const label = (k: string) => (k === "amount" ? "Amount" : k === "bonus" ? "Bonus" : "Total");
+    // Not every row is here: the server's sums, counted the same way.
+    if (wholeRange) {
+      return {
+        parts: keys.map((k) => ({ label: label(k), value: wholeRange[k as "amount" | "bonus" | "total"] ?? 0 })),
+        left: wholeRange.excluded ?? 0,
+      };
+    }
     const col = COL[tab] as Record<string, number | undefined>;
     const sums = keys.map(() => 0);
     let left = 0;
@@ -2356,10 +2431,10 @@ export default function TransactionsPage() {
       });
     }
     return {
-      parts: keys.map((k, i) => ({ label: k === "amount" ? "Amount" : k === "bonus" ? "Bonus" : "Total", value: sums[i] })),
+      parts: keys.map((k, i) => ({ label: label(k), value: sums[i] })),
       left,
     };
-  }, [rows, tab]);
+  }, [rows, tab, wholeRange]);
 
   // ---- bonus-plan typeahead for the deposit Bonus % cell ----
 
@@ -2783,6 +2858,7 @@ export default function TransactionsPage() {
       const mode = parseMode(d[c.mode]);
       if (!mode.ok) return mode;
       const remark = (d[c.remark2] ?? "").trim();
+      const holder = (d[c.holder] ?? "").trim();
       const paidCell = (d[c.paidfrom] ?? "").trim();
       // "Forfeit" in Paid From: the points come back to the kiosk, nobody is
       // paid, no bank moves, and no withdrawal total counts it.
@@ -2818,6 +2894,12 @@ export default function TransactionsPage() {
       // so was easy to miss. An ALL row still waits: nobody knows the figure.
       if (mode.skip_bot && !all && !paidFrom)
         return { ok: false, error: "Fill Paid From — the account the money left from" };
+      if (holder && !account.trim())
+        return { ok: false, error: "Fill Bank Account — the holder's name is saved against it" };
+      // Sent only when it says something new, so a name another desk has just
+      // corrected isn't put back by a row that filled in the old one.
+      const newHolder =
+        withHolder(player.bank_accounts, { bank, number: account, holder }) !== null;
       return {
         ok: true,
         payload: {
@@ -2829,6 +2911,7 @@ export default function TransactionsPage() {
           ...(all ? { withdraw_all: true } : { requested_amount: amt }),
           ...(bank.trim() ? { bank_name: bank.trim() } : {}),
           ...(account.trim() ? { bank_account_number: account.trim() } : {}),
+          ...(newHolder ? { bank_account_holder: holder } : {}),
           ...(remark ? { remark } : {}),
           ...(assign ? { assign_to_me: true } : {}),
         },
@@ -2917,7 +3000,13 @@ export default function TransactionsPage() {
       if (!fromGame) return { ok: false, error: `Unknown game "${from.trim()}"` };
       const toGame = gameByName.get(to.trim().toLowerCase());
       if (!toGame) return { ok: false, error: `Unknown game "${to.trim()}"` };
-      if (fromGame === toGame) return { ok: false, error: "From and To are the same game" };
+      const withinGame = fromGame === toGame;
+      if (withinGame) {
+        if (!username.trim() || !toUsername.trim())
+          return { ok: false, error: `Pick both ${fromGame} IDs — From and To Username` };
+        if (username.trim().toLowerCase() === toUsername.trim().toLowerCase())
+          return { ok: false, error: "From and To are the same game ID" };
+      }
       const all = amount.trim().toLowerCase() === "all";
       const amt = all ? null : parseAmount(amount);
       if (!all && (amt === null || amt <= 0))
@@ -3469,12 +3558,17 @@ export default function TransactionsPage() {
         toast.error(data?.error ?? "Could not save the change");
         return;
       }
-      void loadRangeRows(tab);
+      void reloadRows(tab, { ids: [id] });
       void refresh();
     },
-    [tab, rows, REPARSE_EDIT, parseByTab, parseLeaderWithdrawalDraft, loadRangeRows, refresh],
+    [tab, rows, REPARSE_EDIT, parseByTab, parseLeaderWithdrawalDraft, reloadRows, refresh],
   );
   const parseDraft = parseByTab[tab];
+  // The parsers as of the latest render, for a save that waited on a lookup.
+  const parseByTabRef = useRef(parseByTab);
+  useLayoutEffect(() => {
+    parseByTabRef.current = parseByTab;
+  }, [parseByTab]);
 
   const draftKey = useCallback((d: string[]) => `${tab}:${d.join(" ")}`, [tab]);
 
@@ -3749,7 +3843,7 @@ export default function TransactionsPage() {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            game_accounts: [...accounts, { game_name: game, game_username: login }],
+            game_accounts: linkGameAccount(accounts, { game_name: game, game_username: login }),
           }),
         });
         const data = (await res.json().catch(() => null)) as
@@ -3969,8 +4063,9 @@ export default function TransactionsPage() {
             withdrawals: st.withdrawals.map((x) => (x.withdrawal_id === id ? { ...x, ...saved } : x)),
           }));
         } else {
-          void loadRangeRows("withdrawal");
+          void reloadRows("withdrawal", { ids: [w.withdrawal_id] });
         }
+        useStore.getState().refreshSoon();
         return;
       }
 
@@ -3980,7 +4075,7 @@ export default function TransactionsPage() {
       /**
        * The store only updates its own newest-500 slice, and the sheet draws
        * the range fetch — so without this an edit showed up only on the next
-       * 10s poll. Guess on the range row now, take the server's row after.
+       * poll. Guess on the range row now, take the server's row after.
        */
       const updateDepositDraft = async (depositId: number, patch: DepositPatch) => {
         const match = (r: Deposit) => r.deposit_id === depositId;
@@ -3992,7 +4087,7 @@ export default function TransactionsPage() {
           const saved = res.deposit;
           patchRangeRow<Deposit>("deposit", match, (r) => ({ ...r, ...saved }));
         } else if (!res.ok) {
-          void loadRangeRows("deposit");
+          void reloadRows("deposit", { ids: [depositId] });
         }
         return res;
       };
@@ -4037,7 +4132,8 @@ export default function TransactionsPage() {
           | null;
         if (!res.ok) toast.error(data?.error ?? "Could not change the deposit");
         else if (data?.warning) toast.warning(data.warning, { duration: 10_000 });
-        void loadRangeRows("deposit");
+        void reloadRows("deposit", { ids: [dep.deposit_id] });
+        useStore.getState().refreshSoon();
         return;
       }
       if (colIndex === COL.deposit.member) {
@@ -4129,7 +4225,7 @@ export default function TransactionsPage() {
       updateDeposit,
       accountByLabel,
       patchRangeRow,
-      loadRangeRows,
+      reloadRows,
     ],
   );
   useEffect(() => {
@@ -4165,10 +4261,14 @@ export default function TransactionsPage() {
         : [],
     [tab, selectedNumericIds, transferByIdMap],
   );
-  const freeCreditById = useMemo(
-    () => new Map(freeCredits.map((f) => [f.transaction_id, f])),
-    [freeCredits],
-  );
+  // These three ledgers are only re-read once a minute, while the range rows
+  // are patched by every edit: the range copy has to win, or the delete box
+  // names the amount from before the edit.
+  const freeCreditById = useMemo(() => {
+    const m = new Map(freeCredits.map((f) => [f.transaction_id, f]));
+    for (const f of (rangeRows.freecredit?.rows ?? []) as FreeCredit[]) m.set(f.transaction_id, f);
+    return m;
+  }, [freeCredits, rangeRows.freecredit]);
   const selectedFreeCredits = useMemo(
     () =>
       tab === "freecredit"
@@ -4196,7 +4296,7 @@ export default function TransactionsPage() {
     setPenaltyPrefill({ ...staffErrorSource, nonce: Date.now() });
     setStaffTab("penalty");
     setSelectedIds([]);
-  }, [staffErrorSource]);
+  }, [staffErrorSource, setPenaltyPrefill, setStaffTab]);
 
   const selectedClaims = useMemo(
     () =>
@@ -4285,8 +4385,14 @@ export default function TransactionsPage() {
   const cashOutById = useMemo(() => {
     const m = new Map<number, BankCashOut>();
     for (const c of cashOuts) m.set(c.cash_out_id, c);
+    for (const c of (rangeRows.leaderwithdrawal?.rows ?? []) as BankCashOut[]) m.set(c.cash_out_id, c);
     return m;
-  }, [cashOuts]);
+  }, [cashOuts, rangeRows.leaderwithdrawal]);
+  const leaderTransferById = useMemo(() => {
+    const m = new Map(leaderTransfers.map((t) => [t.transfer_id, t]));
+    for (const t of (rangeRows.leadertransfer?.rows ?? []) as LeaderTransferRow[]) m.set(t.transfer_id, t);
+    return m;
+  }, [leaderTransfers, rangeRows.leadertransfer]);
   const selectedCashOuts = useMemo(
     () =>
       tab === "leaderwithdrawal"
@@ -4300,10 +4406,10 @@ export default function TransactionsPage() {
     () =>
       tab === "leadertransfer"
         ? selectedNumericIds
-            .map((id) => leaderTransfers.find((t) => t.transfer_id === id))
+            .map((id) => leaderTransferById.get(id))
             .filter((t): t is LeaderTransferRow => !!t)
         : [],
-    [tab, selectedNumericIds, leaderTransfers],
+    [tab, selectedNumericIds, leaderTransferById],
   );
   const rebateById = useMemo(() => {
     const m = new Map<number, RebatePayoutLedgerRow>();
@@ -4331,29 +4437,31 @@ export default function TransactionsPage() {
       setActing(true);
       let ok = 0;
       const errors: string[] = [];
-      for (const id of ids) {
-        const res = await fn(id);
-        if (res.ok) ok++;
-        else errors.push(res.error ?? "failed");
-      }
+      await useStore.getState().batch(async () => {
+        for (const id of ids) {
+          const res = await fn(id);
+          if (res.ok) ok++;
+          else errors.push(res.error ?? "failed");
+        }
+      });
       setActing(false);
       setSelectedIds([]);
       /**
        * Redraw the sheet now, rather than on its next heartbeat.
        *
-       * The rows come from /api/worksheet/rows, which polls every ten seconds;
-       * the store's own refresh does not touch them. Without this a deleted row
-       * sat on screen for up to ten seconds after the toast said it was gone,
+       * The rows come from /api/worksheet/rows, which polls once a
+       * minute; the store's own refresh does not touch them. Without this a
+       * deleted row sat on screen until the next poll after the toast said it was gone,
        * which reads as the action having failed.
        */
-      await loadRangeRows(tab);
+      await reloadRows(tab, { ids });
       if (errors.length) {
         toast.error(`${label}: ${ok} done, ${errors.length} failed — ${errors[0]}`);
       } else {
         toast.success(`${label}: ${ok} done`);
       }
     },
-    [acting, loadRangeRows, tab],
+    [acting, reloadRows, tab],
   );
 
   const assignKind =
@@ -4435,7 +4543,7 @@ export default function TransactionsPage() {
       t.status === "failed" ||
       (t.status === "completed" &&
         t.skip_bot === true &&
-        t.from_game.toLowerCase() !== t.to_game.toLowerCase()),
+        !isCreditIn(t)),
   );
   const canDeleteTransfer = useCallback(
     (t: GameTransfer) =>
@@ -4899,18 +5007,14 @@ export default function TransactionsPage() {
      *
      * The shortcut is caught on window before the editor sees it, so without
      * this the row is parsed as it was one keystroke ago — which is why typing
-     * an amount and pressing ⌘S reported "Bad amount """. The flush writes it
-     * into the grid's state and hands it back, because that state update won't
-     * be visible to this call.
+     * an amount and pressing ⌘S reported "Bad amount """. Flushed synchronously
+     * so the grid files it as its own step, and draftsRef holds it on return.
      */
-    const pending = flushEdit.current?.() ?? null;
-    const drafts = pending
-      ? draftsRaw.map((d, i) =>
-          i === pending.draftIndex
-            ? d.map((v, c) => (c === pending.col ? pending.value : v))
-            : d,
-        )
-      : draftsRaw;
+    flushSync(() => {
+      flushEdit.current?.();
+    });
+    let drafts = draftsRef.current[tab];
+    let parse = parseDraft;
 
     /**
      * Resolve any member code we have not met before saving.
@@ -4930,16 +5034,21 @@ export default function TransactionsPage() {
         ),
       ];
       if (unknown.length) {
-        await Promise.all(
-          unknown.map((code) =>
-            searchPlayers(code, { companyId: selectedCompanyId, limit: 5 }),
-          ),
-        );
+        // The save has begun as far as the desk can see: say so while it waits.
+        setSaving(true);
+        await playersByCode(unknown, { companyId: selectedCompanyId });
+        // `parseDraft` belongs to the render before the lookup and can't see
+        // who it found. Let the render that can land, and use its parser.
+        flushSync(() => {});
+        parse = parseByTabRef.current[tab];
+        // The desk may have kept typing while that was out. No second flush:
+        // it would cut a "50" being typed into a "5" and a "0".
+        drafts = draftsRef.current[tab];
       }
     }
 
     const jobs = drafts
-      .map((d, i) => ({ d, i, parsed: parseDraft(d) }))
+      .map((d, i) => ({ d, i, parsed: parse(d) }))
       .filter((j) => !isBlankDraft(tab, j.d) && j.parsed.ok) as Array<{
       d: string[];
       i: number;
@@ -4949,7 +5058,7 @@ export default function TransactionsPage() {
       // The reason was only ever a tooltip on the ! marker, which is a hard
       // place to find an answer when the save just refused. Say it outright.
       const why = drafts
-        .map((d, i) => ({ d, i, parsed: parseDraft(d) }))
+        .map((d, i) => ({ d, i, parsed: parse(d) }))
         .filter((j) => !isBlankDraft(tab, j.d) && !j.parsed.ok)
         .map((j) => `Row ${j.i + 1}: ${(j.parsed as { error?: string }).error ?? "incomplete"}`);
       toast.error("No rows saved", {
@@ -4959,6 +5068,20 @@ export default function TransactionsPage() {
       return;
     }
     setSaving(true);
+    /**
+     * The rows being sent leave the entry area now, not when the server
+     * answers. Whatever is typed from here on is a new row this save knows
+     * nothing about, so finishing it must not write the entry area back.
+     * Blanked in place rather than removed: the rows below stay where they
+     * are, under a cursor that may already be typing in one.
+     */
+    const sent = new Set(jobs.map((j) => j.i));
+    setDraftsByTab((prev) => ({
+      ...prev,
+      [tab]: padDrafts(prev[tab].map((d, i) => (sent.has(i) ? blankRow(tab) : d)), tab),
+    }));
+    // Whatever this save makes comes after every row already here.
+    const newestId = newestRowId(tab);
     const path = COMMIT_PATH[tab];
     const succeeded = new Set<number>();
     const failures = new Map<string, string>(commitErrors);
@@ -4975,11 +5098,39 @@ export default function TransactionsPage() {
         failures.set(draftKey(job.d), res.error ?? "Save failed");
       }
     }
-    const remaining = drafts.filter((_, i) => !succeeded.has(i));
-    setDraftsByTab((prev) => ({ ...prev, [tab]: padDrafts(remaining, tab) }));
+    const rejected = jobs
+      .filter((j) => !succeeded.has(j.i))
+      .map((j) => ({ at: j.i, draft: j.d }));
+    if (rejected.length) {
+      setDraftsByTab((prev) => ({
+        ...prev,
+        [tab]: padDrafts(
+          restoreDrafts(
+            prev[tab],
+            rejected,
+            (d) => isBlankDraft(tab, d),
+            selectedDraftsRef.current,
+            editingDraftRef.current,
+          ),
+          tab,
+        ),
+      }));
+    }
     setCommitErrors(failures);
     setSaving(false);
-    await Promise.all([refresh(), loadLedgers(), loadRangeRows(tab)]);
+    // A holder saved with the row is on the member, which a refresh doesn't
+    // re-read — and the saved row's cell reads it from there.
+    const renamed = jobs
+      .filter((j) => succeeded.has(j.i) && j.parsed.payload.bank_account_holder)
+      .map((j) => j.d[COL.withdrawal.member].trim());
+    await Promise.all([
+      refresh(),
+      loadLedgers(),
+      reloadRows(tab, { after: newestId }),
+      ...(renamed.length
+        ? [playersByCode([...new Set(renamed)], { companyId: selectedCompanyId })]
+        : []),
+    ]);
     const failed = jobs.length - succeeded.size;
     const noun = {
       deposit: "deposit",
@@ -5017,9 +5168,10 @@ export default function TransactionsPage() {
     }
     } finally {
       savingRef.current = false;
+      setSaving(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [saving, isViewer, draftsRaw, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, loadRangeRows, playerByCode, searchPlayers, selectedCompanyId]);
+  }, [saving, isViewer, parseDraft, tab, commitErrors, draftKey, refresh, loadLedgers, reloadRows, newestRowId, playerByCode, playersByCode, selectedCompanyId]);
 
   // Cmd/Ctrl+S saves the ready entry rows from anywhere on the page — and
   // preventDefault stops the browser's own "save this page" dialog.
@@ -5333,7 +5485,7 @@ export default function TransactionsPage() {
     }
     if (confirming.kind === "delete-leadertransfer") {
       const list = confirming.ids
-        .map((id) => leaderTransfers.find((t) => t.transfer_id === id))
+        .map((id) => leaderTransferById.get(id))
         .filter((t): t is LeaderTransferRow => !!t);
       return {
         title: `Delete ${list.length} settlement${list.length === 1 ? "" : "s"}?`,
@@ -5464,7 +5616,7 @@ export default function TransactionsPage() {
     cashOutById, rebateById, accountById, freeCreditById, transferByIdMap,
     runBulk, rejectDeposit, rejectWithdrawal, deleteExpense, reverseBankCashOut,
     deleteDeposit, deleteWithdrawal, deleteFreeCredit, deleteGameTransfer, deleteCashOut, deleteLeaderTransfer,
-    leaderTransfers, userName, transferEndLabel,
+    leaderTransferById, userName, transferEndLabel,
     loadCashOuts, loadRebatePayouts, loadFreeCredits, loadLeaderTransfers,
   ]);
 
@@ -5628,13 +5780,19 @@ export default function TransactionsPage() {
             </span>
           ) : (
             <>
-              {rows.length} row{rows.length === 1 ? "" : "s"}
+              {rowCount.toLocaleString()} row{rowCount === 1 ? "" : "s"}
               {rowsLoadingMore && (
                 <Loader2 className="ml-1 inline h-3 w-3 animate-spin" aria-label="Loading more" />
               )}
             </>
           )}
         </span>
+        {searchCapped && (
+          <span className="text-xs text-amber-700 dark:text-amber-400">
+            Only the newest {MAX_SEARCH_ROWS.toLocaleString()} of{" "}
+            {shownRange?.totals.rows.toLocaleString()} rows were searched — pick a shorter period
+          </span>
+        )}
         {!rowsLoading && rows.length > 0 && (
           <span
             className="rounded-full border border-border bg-muted/40 px-2.5 py-0.5 text-[11px] tabular-nums text-foreground"
@@ -5643,7 +5801,7 @@ export default function TransactionsPage() {
               (rowSums.left
                 ? `\n${rowSums.left} failed / reversed / skipped row${rowSums.left === 1 ? " is" : "s are"} left out.`
                 : "") +
-              (rowsLoadingMore ? "\nStill loading — the sum grows as the rest arrives." : "")
+              (rowsLoadingMore && narrowed ? "\nStill loading — the sum grows as the rest arrives." : "")
             }
           >
             {rowSums.parts.map((p, i) => (
@@ -5751,7 +5909,9 @@ export default function TransactionsPage() {
               ) : (
                 <Save className="h-3.5 w-3.5" />
               )}
-              Save {readyCount > 0 ? `${readyCount} row${readyCount === 1 ? "" : "s"}` : "rows"}
+              {saving
+                ? "Saving…"
+                : `Save ${readyCount > 0 ? `${readyCount} row${readyCount === 1 ? "" : "s"}` : "rows"}`}
               <span className="hidden text-[10px] opacity-70 lg:inline">{MOD_LABEL}S</span>
             </Button>
           )}
@@ -5875,13 +6035,16 @@ export default function TransactionsPage() {
         rows={rows}
         drafts={drafts}
         onDraftsChange={onDraftsChange}
+        filledFrom={filledFrom}
         draftStatus={draftStatus}
         flushRef={flushEdit}
+        editingDraftRef={editingDraftRef}
         readOnly={isViewer || tab === "rebate"}
         committedEditable={committedEditable}
         committedEditValue={committedEditValue}
         onCommittedEdit={onCommittedEdit}
         onSelectedRowsChange={setSelectedIds}
+        onSelectedDraftsChange={onSelectedDraftsChange}
         draftSuggestions={draftSuggestions}
         suggestionQuery={suggestionQuery}
         onSuggestionAction={onSuggestionAction}
@@ -5891,7 +6054,11 @@ export default function TransactionsPage() {
         // rows once the committed rows are actually there.
         focusKey={`${tab}:${hydrated}`}
         loading={rowsLoading}
-        loadingMore={rowsLoadingMore}
+        loadingMore={rowsLoadingMore && narrowed}
+        // Not while filtering: the rows left out are already on their way.
+        olderCount={narrowed ? 0 : olderCount}
+        onLoadOlder={onLoadOlder}
+        onLoadAll={onLoadAll}
       />
       </>
       )}

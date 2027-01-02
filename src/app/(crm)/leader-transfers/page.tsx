@@ -530,6 +530,7 @@ function NewTransferDialog({
         return;
       }
       toast.success("Leader transfer recorded");
+      useStore.getState().refreshSoon();
       onDone();
     } catch {
       toast.error("Network error");

@@ -3,15 +3,12 @@ import { z } from "zod";
 import { db } from "@/db";
 import { gameTransfers, players, transactions } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { assertInCsWindow } from "@/lib/report-sql";
+import { assertCsCanEdit } from "@/lib/cs-limits";
 import { assertNotArchived, jsonError } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
-import {
-  applyCreditRebook,
-  holdsGameLogin,
-  resolveGameLogin,
-  type CreditLeg,
-} from "@/lib/game-credits";
+import { holdsGameLogin, resolveGameLogin } from "@/lib/game-credits";
+import { rebookTransfer, transferDebited } from "@/lib/transfer-rebook";
+import { isCreditIn, sameGame } from "@/lib/credit-in";
 import { canonicalise } from "@/lib/game-name";
 import { InsufficientKioskCreditError } from "@/lib/kiosk-credit";
 import { releaseFailedCreditIn } from "@/lib/failed-credit-in";
@@ -55,7 +52,7 @@ const patchSchema = z.object({
  *
  * A completed manual move has already booked, so an edit re-books under a
  * lock on the transfer row, in one transaction:
- *   - out with the old: the from-wallet gets the amount back, the to-wallet
+ *   - out with the old: the from-wallet gets back what it gave, the to-wallet
  *     gives it up, and the two kiosk floats swap back (from spends, to
  *     regains) — the exact reverse of POST;
  *   - in with the new: the same four legs the other way, on the new games,
@@ -87,7 +84,7 @@ export async function PATCH(
         .where(eq(gameTransfers.transfer_id, transferId))
         .for("update");
       if (!row) throw new AuthError(404, "Transfer not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { playerId: row.player_id, createdAt: row.created_at });
 
       const [oldPlayer] = await txn
         .select()
@@ -106,7 +103,7 @@ export async function PATCH(
             : "That transfer predates the manual flag — it can't be edited here",
         );
       }
-      if (row.from_game.toLowerCase() === row.to_game.toLowerCase()) {
+      if (isCreditIn(row)) {
         throw new AuthError(
           409,
           "That's a credit-in, not a transfer — correct it from the free credit or referral bonus it pays",
@@ -138,9 +135,6 @@ export async function PATCH(
       const oldTo = await canonicalise(row.to_game, txn);
       const newFrom = body.from_game !== undefined ? await canonicalise(body.from_game, txn) : oldFrom;
       const newTo = body.to_game !== undefined ? await canonicalise(body.to_game, txn) : oldTo;
-      if (newFrom.toLowerCase() === newTo.toLowerCase()) {
-        throw new AuthError(400, "From and to game must differ");
-      }
 
       const oldFromLogin = resolveGameLogin(oldPlayer.game_accounts, oldFrom, row.from_game_username);
       const oldToLogin = resolveGameLogin(oldPlayer.game_accounts, oldTo, row.to_game_username);
@@ -162,6 +156,31 @@ export async function PATCH(
             : oldLogin;
       const newFromLogin = loginFor(body.from_game_username, newFrom, oldFrom, oldFromLogin);
       const newToLogin = loginFor(body.to_game_username, newTo, oldTo, oldToLogin);
+      if (sameGame({ from_game: newFrom, to_game: newTo })) {
+        // Neither end may be a guess: an end whose game or member just changed
+        // fell back to the first account, which could be the wrong one of two.
+        const guessed = (explicit: string | null | undefined, game: string, oldGame: string) =>
+          !explicit?.trim() && (playerChanged || game.toLowerCase() !== oldGame.toLowerCase());
+        if (
+          guessed(body.from_game_username, newFrom, oldFrom) ||
+          guessed(body.to_game_username, newTo, oldTo)
+        ) {
+          throw new AuthError(
+            400,
+            `To move between two ${newFrom} IDs, delete this row and key it again with both IDs`,
+          );
+        }
+        if (
+          isCreditIn({
+            from_game: newFrom,
+            to_game: newTo,
+            from_game_username: newFromLogin,
+            to_game_username: newToLogin,
+          })
+        ) {
+          throw new AuthError(400, "From and To are the same game ID");
+        }
+      }
       for (const [game, login, oldGame, oldLogin] of [
         [newFrom, newFromLogin, oldFrom, oldFromLogin],
         [newTo, newToLogin, oldTo, oldToLogin],
@@ -202,30 +221,34 @@ export async function PATCH(
 
       const nowIso = new Date().toISOString();
       let negativeWallets: Array<{ game: string; login: string; balance: number }> = [];
+      let fromDebited: number | undefined;
       if (bookingChanged) {
-        const legs: CreditLeg[] = [];
-        if (wasBooked) {
-          const amt = row.transfer_amount;
-          const co = oldPlayer.company_entity_id;
-          const pid = oldPlayer.player_id;
-          legs.push(
-            { kind: "wallet", playerId: pid, gameName: oldFrom, login: oldFromLogin, delta: amt },
-            { kind: "wallet", playerId: pid, gameName: oldTo, login: oldToLogin, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: oldFrom, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: oldTo, delta: amt },
-          );
-        }
-        if (willBeBooked) {
-          const co = newPlayer.company_entity_id;
-          const pid = newPlayer.player_id;
-          legs.push(
-            { kind: "wallet", playerId: pid, gameName: newFrom, login: newFromLogin, delta: -newAmount },
-            { kind: "wallet", playerId: pid, gameName: newTo, login: newToLogin, delta: newAmount },
-            { kind: "kiosk", companyEntityId: co, gameName: newFrom, delta: newAmount },
-            { kind: "kiosk", companyEntityId: co, gameName: newTo, delta: -newAmount },
-          );
-        }
-        ({ negativeWallets } = await applyCreditRebook(txn, legs, nowIso));
+        ({ negativeWallets, fromDebited } = await rebookTransfer(txn, {
+          prev: wasBooked
+            ? {
+                playerId: oldPlayer.player_id,
+                companyEntityId: oldPlayer.company_entity_id,
+                from: oldFrom,
+                fromLogin: oldFromLogin,
+                to: oldTo,
+                toLogin: oldToLogin,
+                amount: row.transfer_amount,
+                debited: await transferDebited(txn, row),
+              }
+            : null,
+          next: willBeBooked
+            ? {
+                playerId: newPlayer.player_id,
+                companyEntityId: newPlayer.company_entity_id,
+                from: newFrom,
+                fromLogin: newFromLogin,
+                to: newTo,
+                toLogin: newToLogin,
+                amount: newAmount,
+              }
+            : null,
+          nowIso,
+        }));
       }
 
       const before = {
@@ -296,6 +319,7 @@ export async function PATCH(
           from: newFrom,
           to: newTo,
           rebooked: bookingChanged,
+          ...(fromDebited !== undefined ? { from_debited: fromDebited } : {}),
           before,
           after,
         },
@@ -377,7 +401,7 @@ export async function DELETE(
         .where(eq(gameTransfers.transfer_id, transferId))
         .for("update");
       if (!row) throw new AuthError(404, "Transfer not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { playerId: row.player_id, createdAt: row.created_at });
 
       const [player] = await txn
         .select()
@@ -408,7 +432,7 @@ export async function DELETE(
             : "That transfer predates the manual flag — it can't be deleted once completed",
         );
       }
-      if (row.status === "completed" && row.from_game.toLowerCase() === row.to_game.toLowerCase()) {
+      if (row.status === "completed" && isCreditIn(row)) {
         throw new AuthError(
           409,
           "That's a completed credit-in — remove it from the free credit or referral bonus it pays",
@@ -424,19 +448,20 @@ export async function DELETE(
       let negativeWallets: Array<{ game: string; login: string; balance: number }> = [];
       const wasBooked = row.status === "completed";
       if (wasBooked) {
-        const amt = row.transfer_amount;
-        const co = player.company_entity_id;
-        const pid = player.player_id;
-        ({ negativeWallets } = await applyCreditRebook(
-          txn,
-          [
-            { kind: "wallet", playerId: pid, gameName: from, login: fromLogin, delta: amt },
-            { kind: "wallet", playerId: pid, gameName: to, login: toLogin, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: from, delta: -amt },
-            { kind: "kiosk", companyEntityId: co, gameName: to, delta: amt },
-          ],
+        ({ negativeWallets } = await rebookTransfer(txn, {
+          prev: {
+            playerId: player.player_id,
+            companyEntityId: player.company_entity_id,
+            from,
+            fromLogin,
+            to,
+            toLogin,
+            amount: row.transfer_amount,
+            debited: await transferDebited(txn, row),
+          },
+          next: null,
           nowIso,
-        ));
+        }));
       }
 
       // A failed credit-in still marked as given — rows that failed before

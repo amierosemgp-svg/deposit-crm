@@ -4,9 +4,11 @@ import { db } from "@/db";
 import { gameCredits, gameTransfers, players, transactions } from "@/db/schema";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
 import { assertNotArchived, jsonError } from "@/lib/api-helpers";
+import { isCreditIn, sameGame } from "@/lib/credit-in";
 import { canonicalise } from "@/lib/game-name";
 import {
   creditWhere,
+  holdsGameLogin,
   InsufficientCreditError,
   moveGameCredit,
   resolveGameLogin,
@@ -67,8 +69,11 @@ export async function POST(request: Request) {
     // resolve to one name here or the credit move fails at completion.
     const fromGame = await canonicalise(body.from_game);
     const toGame = await canonicalise(body.to_game);
-    if (fromGame.toLowerCase() === toGame.toLowerCase()) {
-      return jsonError("From and to game must differ");
+    const withinGame = sameGame({ from_game: fromGame, to_game: toGame });
+    // Never guessed: a blank login means the first account, and between two
+    // accounts of one game that could be the wrong end.
+    if (withinGame && !(body.from_game_username?.trim() && body.to_game_username?.trim())) {
+      return jsonError(`Pick both ${fromGame} IDs — the one it leaves and the one it goes to`);
     }
 
     const result = await db.transaction(async (txn) => {
@@ -87,6 +92,23 @@ export async function POST(request: Request) {
 
       const fromLogin = resolveGameLogin(player.game_accounts, fromGame, body.from_game_username);
       const toLogin = resolveGameLogin(player.game_accounts, toGame, body.to_game_username);
+      if (withinGame) {
+        if (
+          isCreditIn({
+            from_game: fromGame,
+            to_game: toGame,
+            from_game_username: fromLogin,
+            to_game_username: toLogin,
+          })
+        ) {
+          throw new AuthError(400, "From and To are the same game ID");
+        }
+        for (const login of [fromLogin, toLogin]) {
+          if (!holdsGameLogin(player.game_accounts, fromGame, login)) {
+            throw new AuthError(422, `${player.username} has no ${fromGame} login "${login}"`);
+          }
+        }
+      }
       const [fromCredit] = await txn
         .select()
         .from(gameCredits)
@@ -109,9 +131,11 @@ export async function POST(request: Request) {
       // Shared with the agent's completion handler so both debit and credit
       // the same rows the same way.
       let moved = amount;
+      // What the source wallet really lost. An undo gives back this, not `moved`.
+      let fromDebited = 0;
       if (skipBot) {
         try {
-          moved = await moveGameCredit(txn, {
+          ({ moved, debited: fromDebited } = await moveGameCredit(txn, {
             playerId: body.player_id,
             fromGame,
             fromLogin,
@@ -121,7 +145,7 @@ export async function POST(request: Request) {
             all: transferAll,
             allowWin: true,
             nowIso,
-          });
+          }));
         } catch (e) {
           if (e instanceof InsufficientCreditError) throw new AuthError(422, e.message);
           throw e;
@@ -133,11 +157,10 @@ export async function POST(request: Request) {
        * The float follows the credit between kiosks.
        *
        * Taking a player's credit out of one game returns it to that game's
-       * float; putting it into another spends that one's. Skipped when both
-       * ends are the same game — that shape is a credit-in, not a move, and
-       * the two legs would cancel a debit that should stand.
+       * float; putting it into another spends that one's. Skipped between two
+       * logins of one game: the same float takes it back and gives it out.
        */
-      if (fromGame.toLowerCase() !== toGame.toLowerCase()) {
+      if (!withinGame) {
         try {
           await moveKioskCredit(txn, {
             companyEntityId: player.company_entity_id,
@@ -201,11 +224,14 @@ export async function POST(request: Request) {
           source: skipBot ? "manual" : "bot",
           from: fromGame,
           to: toGame,
+          from_game_username: fromLogin,
+          to_game_username: toLogin,
           transfer_all: transferAll,
           ...(winNote ? { win_note: winNote } : {}),
           // What we believed the source held when CS asked — context for the
           // figure the agent later reports, not an instruction.
           cached_from_balance: fromBalance,
+          ...(skipBot ? { from_debited: fromDebited } : {}),
         },
       });
 

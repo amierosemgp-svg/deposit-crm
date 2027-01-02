@@ -222,7 +222,7 @@ function KillPanel({
                   onChange={() => toggle("all")}
                 />
                 <span className="flex-1 font-semibold text-red-700 dark:text-red-400">
-                  All casinos (everyone signed out)
+                  All casinos in your group (everyone in it signed out)
                 </span>
                 {state.global.active && (
                   <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white">
@@ -301,7 +301,7 @@ function KillPanel({
           description={
             confirm.action === "activate"
               ? target === "all"
-                ? "Every bot gets a stop-and-wipe order on its next poll (delete local credentials, config and data; clear and close its browsers; don't reconnect), and every CRM sign-in is invalidated — you included."
+                ? "Every bot of your group gets a stop-and-wipe order on its next poll (delete local credentials, config and data; clear and close its browsers; don't reconnect), and everyone in your group is signed out — you included. The other main company keeps running."
                 : "This casino's bots get a stop-and-wipe order on their next poll (delete local credentials, config and data; clear and close their browsers; don't reconnect), and its CS are signed out. Other casinos keep running."
               : "Re-opens the bot API for these casinos so their agents can reconnect. Anyone signed out stays signed out — they just log in again."
           }
@@ -310,7 +310,7 @@ function KillPanel({
               ? [
                   { label: "Casinos", value: nameOf(target), emphasis: true },
                   { label: "Their bots", value: "Stop + wipe on next poll" },
-                  { label: "Signed out", value: target === "all" ? "Everyone, you included" : "Their CS" },
+                  { label: "Signed out", value: target === "all" ? "Everyone in your group, you included" : "Their CS" },
                 ]
               : [
                   { label: "Casinos", value: nameOf(target), emphasis: true },

@@ -4,7 +4,7 @@ import { db } from "@/db";
 import { bankAccounts, deposits, players, referralBonuses, transactions } from "@/db/schema";
 import { canActOnClaim } from "@/lib/claims";
 import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
-import { assertInCsWindow } from "@/lib/report-sql";
+import { assertCsCanEdit } from "@/lib/cs-limits";
 import { jsonError } from "@/lib/api-helpers";
 import { canOverrideEligibility, resolveBonusForDeposit } from "@/lib/bonus";
 import { InsufficientBankBalanceError } from "@/lib/bank-balance";
@@ -132,7 +132,7 @@ export async function PATCH(
         .where(eq(deposits.deposit_id, depositId))
         .for("update");
       if (!row) throw new AuthError(404, "Deposit not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { companyId: row.company_entity_id, createdAt: row.created_at });
       if (
         user.companyIds !== null &&
         row.company_entity_id !== null &&
@@ -760,7 +760,7 @@ export async function DELETE(
         .where(eq(deposits.deposit_id, depositId))
         .for("update");
       if (!row) throw new AuthError(404, "Deposit not found");
-      assertInCsWindow(user, row.created_at);
+      await assertCsCanEdit(user, { companyId: row.company_entity_id, createdAt: row.created_at });
       if (
         user.companyIds !== null &&
         row.company_entity_id !== null &&

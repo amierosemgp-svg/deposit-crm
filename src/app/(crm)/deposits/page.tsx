@@ -418,11 +418,13 @@ export default function DepositsPage() {
     setBulkApproving(true);
     let ok = 0;
     let failed = 0;
-    for (const id of approvable) {
-      const res = await approveDeposit(id);
-      if (res.ok) ok += 1;
-      else failed += 1;
-    }
+    await useStore.getState().batch(async () => {
+      for (const id of approvable) {
+        const res = await approveDeposit(id);
+        if (res.ok) ok += 1;
+        else failed += 1;
+      }
+    });
     setBulkApproving(false);
     setSelectedIds(new Set());
     if (ok > 0)
@@ -783,7 +785,7 @@ export default function DepositsPage() {
             ) : (
               <>
                 <span className="text-[11px] text-muted-foreground">
-                  Auto-refresh: every 10s
+                  Auto-refresh: every minute
                 </span>
                 <Button
                   variant="outline"
@@ -1327,7 +1329,7 @@ export default function DepositsPage() {
               </span>
             )}
           </span>
-          <span>Connected: OpenClaw Agent · Auto-sync every 10s</span>
+          <span>Connected: OpenClaw Agent · Auto-sync every minute</span>
         </div>
       </Card>
 

@@ -194,6 +194,31 @@ export async function playerGameInfoMap(
   return new Map(rows.map((r) => [r.player_id, r]));
 }
 
+/**
+ * The player's game accounts with one login moved to the front of its game's
+ * entries — inserted there if the player's list doesn't hold it. Other games'
+ * entries and the order among the rest are untouched.
+ */
+export function pinLoginFirst(
+  accounts: Array<{ game_name: string; game_username: string }> | null,
+  gameName: string | null,
+  login: string | null,
+): Array<{ game_name: string; game_username: string }> | null {
+  if (!gameName || !login) return accounts;
+  const list = accounts ?? [];
+  const sameGame = (a: { game_name: string }) =>
+    a.game_name.toLowerCase() === gameName.toLowerCase();
+  const isPinned = (a: { game_name: string; game_username: string }) =>
+    sameGame(a) && a.game_username.toLowerCase() === login.toLowerCase();
+  const pinned = list.find(isPinned) ?? { game_name: gameName, game_username: login };
+  const rest = list.filter((a) => !isPinned(a));
+  // Where the game's first entry sits in the original list. The pinned entry is
+  // never before it, so removing the pinned entry leaves this index valid.
+  const firstOfGame = list.findIndex(sameGame);
+  const at = firstOfGame === -1 ? rest.length : firstOfGame;
+  return [...rest.slice(0, at), pinned, ...rest.slice(at)];
+}
+
 export function depositToBotJson(
   d: typeof deposits.$inferSelect,
   player?: PlayerGameInfo | null,
@@ -236,8 +261,16 @@ export function depositToBotJson(
     // selected_game_username when set, else the player's first account.
     game_username:
       match?.game_username ?? d.selected_game_username ?? null,
-    // Full list of the player's game accounts, for reference.
-    game_accounts: gameAccounts,
+    // Full list of the player's game accounts, for reference — with the login
+    // this deposit tops up moved to the front of its game (added if missing).
+    // The agent has been crediting the first listed account for the game
+    // rather than `game_username`, so the pinned login goes first to land the
+    // credit where CS chose. Remove once the agent reads `game_username`.
+    game_accounts: pinLoginFirst(
+      gameAccounts,
+      d.selected_game,
+      match?.game_username ?? d.selected_game_username ?? null,
+    ),
     game_topup_reference: d.game_topup_reference,
     // Who created it: "manual" = typed into the CRM by a person, "bot" = a bank
     // credit the agent detected.

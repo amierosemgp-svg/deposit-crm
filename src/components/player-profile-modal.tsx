@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useStore } from "@/lib/store";
-import { useHydratePlayers } from "@/lib/use-players";
+import { useGameCredits, useHydratePlayers } from "@/lib/use-players";
 import { formatRM, formatShortDateTime, formatRelative, initialsOf, maskPhone } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import {
@@ -26,6 +26,7 @@ import {
 import { StatusBadge } from "./status-badge";
 import { GameAccountHistory } from "./game-account-history";
 import { AutoAssignGameButton } from "./auto-assign-game-button";
+import { BotGameActions } from "./bot-game-actions";
 import { PlayerTransactionsTab } from "./player-transactions-tab";
 import { ReferralTab } from "./referral-tab";
 import { ReferralBonusTab } from "./referral-bonus-tab";
@@ -52,6 +53,7 @@ import {
   Archive,
   ArchiveRestore,
 } from "lucide-react";
+import { linkGameAccount } from "@/lib/game-account-order";
 
 
 const EMPTY_BANK = { bank_name: "", account_number: "", account_holder: "" };
@@ -101,6 +103,7 @@ export function PlayerProfileModal({
   // The profile may be opened from a row whose member we have never fetched.
   useHydratePlayers(useMemo(() => [playerId, player?.upline_player_id], [playerId, player?.upline_player_id]));
   const gameCredits = useStore((s) => s.gameCredits);
+  const balanceKnown = useGameCredits(useMemo(() => [open ? playerId : null], [open, playerId]))(playerId);
   const deposits = useStore((s) => s.deposits);
   const withdrawals = useStore((s) => s.withdrawals);
   const me = useStore((s) => s.me);
@@ -264,7 +267,7 @@ export function PlayerProfileModal({
     const res = await updatePlayer(player.player_id, {
       game_accounts:
         editingGame === null
-          ? [...list, entry]
+          ? linkGameAccount(list, entry)
           : list.map((g, i) => (i === editingGame ? entry : g)),
     });
     setSavingGame(false);
@@ -604,7 +607,7 @@ export function PlayerProfileModal({
                                               )}
                                             </span>
                                             <span className={bal > 0 ? "text-sm font-semibold" : "text-sm text-muted-foreground"}>
-                                              {formatRM(bal)}
+                                              {balanceKnown ? formatRM(bal) : "…"}
                                             </span>
                                           </div>
                                         );
@@ -815,6 +818,7 @@ export function PlayerProfileModal({
                                       <AutoAssignGameButton playerId={player.player_id} />
                                     </div>
                                   )}
+                                  {!isViewer && <BotGameActions playerId={player.player_id} />}
                                   {gameFormOpen && (
                                     <div className="mb-2 rounded-md border bg-muted/20 p-3 space-y-2">
                                       <div className="grid grid-cols-2 gap-2">

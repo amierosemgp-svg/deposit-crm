@@ -10,6 +10,7 @@ import {
   transactions,
 } from "@/db/schema";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { playerSearchWhere } from "@/lib/player-search";
 import { findOrCreatePerson } from "@/lib/people";
 import { formatCode } from "@/lib/lead-lists";
 import { AuthError, authErrorResponse, requireUser, requireWriteUser } from "@/lib/auth";
@@ -61,6 +62,9 @@ const INSERT_CHUNK = 500;
  *   ids      comma-separated player ids — hydrate exactly these, no paging
  *   q        free text over member code, name, phone and game logins
  *   company  restrict to one company (must be in scope)
+ *   login    exact game login, repeatable — every member holding one, no paging
+ *   code     exact member code, repeatable — no paging
+ *   total=0  skip counting the matches, for a picker that only shows the first few
  *   prefix   member-code series, e.g. GA
  *   upline   members introduced by this player
  *   last_dep "never", "within:30", "over:90" — how long since they last paid in
@@ -144,22 +148,91 @@ export async function GET(request: Request) {
     }
 
     /**
+     * Whose codes these are. Exact and unpaged, off the code index: saving a
+     * row only needs the member whose code was typed, not a search.
+     */
+    const codes = [
+      ...new Set(sp.getAll("code").map((v) => v.trim().toLowerCase()).filter(Boolean)),
+    ];
+    if (codes.length) {
+      if (codes.length > MAX_LOGINS) {
+        return jsonError(`Too many codes — ${MAX_LOGINS} at a time`);
+      }
+      scope.push(
+        sql`lower(p.username) IN (${sql.join(codes.map((c) => sql`${c}`), sql`, `)})`,
+      );
+      const rows = await db.execute(sql`
+        SELECT to_jsonb(p) || jsonb_build_object(
+                 'last_deposit_at',
+                 (SELECT max(d.deposit_date) FROM deposits d
+                   WHERE d.player_id = p.player_id AND d.status <> 'failed')) AS row
+          FROM players p
+         WHERE ${sql.join(scope, sql` AND `)}`);
+      const list = rows.rows.map((r) => (r as { row: unknown }).row);
+      return Response.json({ players: list, total: list.length, limit: list.length, offset: 0 });
+    }
+
+    /**
+     * Who holds these logins. Exact and unpaged: the sheet fills a member in
+     * only when one member holds the login, so a cut-off list would let it
+     * take a shared login for a unique one.
+     */
+    const logins = [
+      ...new Set(sp.getAll("login").map((v) => v.trim().toLowerCase()).filter(Boolean)),
+    ];
+    if (logins.length) {
+      if (logins.length > MAX_LOGINS) {
+        return jsonError(`Too many logins — ${MAX_LOGINS} at a time`);
+      }
+      const everyone = [...scope];
+      scope.push(sql`EXISTS (
+        SELECT 1 FROM jsonb_array_elements(coalesce(p.game_accounts, '[]'::jsonb)) g
+         WHERE lower(trim(g->>'game_username')) IN (${sql.join(
+           logins.map((l) => sql`${l}`),
+           sql`, `,
+         )}))`);
+      const rows = await db.execute(sql`
+        SELECT to_jsonb(p) || jsonb_build_object(
+                 'last_deposit_at',
+                 (SELECT max(d.deposit_date) FROM deposits d
+                   WHERE d.player_id = p.player_id AND d.status <> 'failed')) AS row
+          FROM players p
+         WHERE ${sql.join(scope, sql` AND `)}`);
+      const list = rows.rows.map((r) => (r as { row: { username: string } }).row);
+      // Casinos reuse member codes (Pokercity and Genting share thousands), and
+      // a sheet cell holds only the code. Say who else answers to these.
+      const codes = [...new Set(list.map((p) => p.username.trim().toLowerCase()))];
+      const sameCode = codes.length
+        ? (
+            await db.execute(sql`
+              SELECT p.player_id, lower(trim(p.username)) AS code, p.company_entity_id
+                FROM players p
+               WHERE ${sql.join(
+                 [
+                   ...everyone,
+                   sql`lower(trim(p.username)) IN (${sql.join(codes.map((c) => sql`${c}`), sql`, `)})`,
+                 ],
+                 sql` AND `,
+               )}`)
+          ).rows
+        : [];
+      return Response.json({
+        players: list,
+        total: list.length,
+        limit: list.length,
+        offset: 0,
+        same_code: sameCode,
+      });
+    }
+
+    /**
      * Search covers what CS actually types: the member code, the name, the
      * phone, and the game login — a player is often identified by the login
      * written on a deposit slip rather than by their code.
      */
     const q = (sp.get("q") ?? "").trim().toLowerCase();
     if (q) {
-      const like = `%${q}%`;
-      scope.push(sql`(
-        lower(p.username) LIKE ${like}
-        OR lower(p.full_name) LIKE ${like}
-        OR lower(coalesce(p.contact_number, '')) LIKE ${like}
-        OR lower(coalesce(p.telegram_username, '')) LIKE ${like}
-        OR EXISTS (
-          SELECT 1 FROM jsonb_array_elements(coalesce(p.game_accounts, '[]'::jsonb)) g
-           WHERE lower(g->>'game_username') LIKE ${like})
-      )`);
+      scope.push(playerSearchWhere(q));
     }
 
     // Everyone this member introduced — the Referrals tab's own list.
@@ -213,16 +286,22 @@ export async function GET(request: Request) {
                  WHERE d.player_id = p.player_id AND d.status <> 'failed')) AS row
         FROM players p
        WHERE ${where}
-       -- Newest first, player_id breaking ties: a bulk import gives every row
+       -- A search for a whole member code answers with that member first: every
+       -- longer code contains it, and a short page would leave it out.
+       -- Then newest first, player_id breaking ties: a bulk import gives every row
        -- the same registration_date, and without the tiebreak the same member
        -- can appear on two pages and another on none.
-       ORDER BY p.registration_date DESC, p.player_id DESC
+       ORDER BY ${q ? sql`(lower(p.username) = ${q}) DESC,` : sql``} p.registration_date DESC, p.player_id DESC
        LIMIT ${limit} OFFSET ${offset}`);
 
-    const [totals] = (await db.execute(sql`
-      SELECT count(*)::int AS total FROM players p WHERE ${where}`)).rows as unknown as {
-      total: number;
-    }[];
+    // The count reads every match again, so it is skipped when nobody asked.
+    const [totals] =
+      sp.get("total") === "0"
+        ? [{ total: rows.rows.length }]
+        : ((await db.execute(sql`
+            SELECT count(*)::int AS total FROM players p WHERE ${where}`)).rows as unknown as {
+            total: number;
+          }[]);
 
     return Response.json({
       players: rows.rows.map((r) => (r as { row: unknown }).row),
@@ -239,6 +318,9 @@ export async function GET(request: Request) {
 
 /** Most ids one hydrate call may ask for — a sheet page is far smaller. */
 const MAX_HYDRATE = 500;
+
+/** Most logins or codes one lookup may name; the store splits a longer paste. */
+const MAX_LOGINS = 100;
 
 /** POST /api/players — create one player, or an array (import). */
 export async function POST(request: Request) {

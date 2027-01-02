@@ -19,6 +19,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
+import { useGameCredits } from "@/lib/use-players";
 import { usePlayerProfile } from "@/components/player-name-link";
 import { formatRM, maskPhone } from "@/lib/format";
 import type { Player } from "@/lib/types";
@@ -321,6 +322,9 @@ export default function PlayersPage() {
    * Two accounts on one game is normal here, so the game name alone does not
    * identify the wallet — the balance is shown against the login it belongs to.
    */
+  const balanceKnown = useGameCredits(
+    useMemo(() => pageRows.filter((p) => p.game_accounts?.length).map((p) => p.player_id), [pageRows]),
+  );
   const gameAccountsLabel = useCallback(
     (p: Player) => {
       const accounts = p.game_accounts ?? [];
@@ -334,11 +338,11 @@ export default function PlayersPage() {
               (c.game_username ?? "").toLowerCase() ===
                 (a.game_username ?? "").toLowerCase(),
           );
-          return `${a.game_name} ${formatRM(credit?.current_balance ?? 0)}`;
+          return `${a.game_name} ${balanceKnown(p.player_id) ? formatRM(credit?.current_balance ?? 0) : "…"}`;
         })
         .join(" · ");
     },
-    [gameCredits],
+    [gameCredits, balanceKnown],
   );
   const [listFilter, setListFilter] = useState("all");
   const [saving, setSaving] = useState(false);
@@ -1226,6 +1230,7 @@ export default function PlayersPage() {
         toast.error(data?.error ?? "Could not update the member");
         return;
       }
+      useStore.getState().refreshSoon();
       const saved = data.player;
       setPageRows((rows) =>
         rows.map((r) => (r.player_id === saved.player_id ? { ...r, ...saved } : r)),
@@ -1267,7 +1272,7 @@ export default function PlayersPage() {
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {/* Worksheet tabs — Excel style, same as Transactions. */}
-      <div className="flex shrink-0 items-end gap-0.5 border-b border-border bg-muted/40 px-2 pt-1.5">
+      <div className="flex shrink-0 items-end gap-0.5 border-b border-border bg-muted/40 px-2 pt-1.5 max-lg:flex-wrap">
         {tabs.map(({ key, label }) => (
           <button
             key={key}
@@ -1286,7 +1291,7 @@ export default function PlayersPage() {
             {label}
           </button>
         ))}
-        <span className="ml-3 pb-1.5 text-[11px] text-muted-foreground">
+        <span className="ml-3 pb-1.5 text-[11px] text-muted-foreground max-lg:-mx-2 max-lg:w-[calc(100%+1rem)] max-lg:border-t max-lg:bg-background max-lg:px-3 max-lg:pt-1.5">
           {tab === "players"
             ? "Entry: Name · Member Code — use New player for anything more"
             : tab === "archived"

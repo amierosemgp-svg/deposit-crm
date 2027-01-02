@@ -36,9 +36,10 @@ const STATUS_STYLE: Record<Bonus["status"], string> = {
 };
 
 /**
- * What this player has earned by referring others: 20% of each downline's
- * first deposit, paid once. CS picks which of the upline's games the credit
- * goes into, and whether the agent moves it or they already did it by hand.
+ * What this player has earned by referring others: the casino's rate on each
+ * downline's first deposit, paid once. CS picks which of the upline's games the
+ * credit goes into, and whether the agent moves it or they already did it by
+ * hand.
  */
 export function ReferralBonusTab({ playerId }: { playerId: number }) {
   const [assigning, setAssigning] = useState<number | null>(null);
@@ -65,14 +66,15 @@ export function ReferralBonusTab({ playerId }: { playerId: number }) {
     key: string;
     bonuses: Bonus[];
     pendingTotal: number;
+    rate: number | null;
     error: string | null;
-  }>({ key: "", bonuses: [], pendingTotal: 0, error: null });
+  }>({ key: "", bonuses: [], pendingTotal: 0, rate: null, error: null });
 
   const load = useCallback(async () => {
     const res = await fetch(`/api/players/${playerId}/referral-bonuses`);
     const d = await res.json();
     if (d.error) throw new Error(d.error);
-    return d as { bonuses: Bonus[]; pending_total: number };
+    return d as { bonuses: Bonus[]; pending_total: number; rate: number };
   }, [playerId]);
 
   useEffect(() => {
@@ -84,6 +86,7 @@ export function ReferralBonusTab({ playerId }: { playerId: number }) {
           key: requestKey,
           bonuses: d.bonuses,
           pendingTotal: d.pending_total,
+          rate: d.rate,
           error: null,
         });
       })
@@ -93,6 +96,7 @@ export function ReferralBonusTab({ playerId }: { playerId: number }) {
           key: requestKey,
           bonuses: [],
           pendingTotal: 0,
+          rate: null,
           error: e instanceof Error ? e.message : "Could not load bonuses",
         });
       });
@@ -104,6 +108,7 @@ export function ReferralBonusTab({ playerId }: { playerId: number }) {
   const loading = result.key !== requestKey;
   const bonuses = loading ? [] : result.bonuses;
   const pendingTotal = loading ? 0 : result.pendingTotal;
+  const rate = loading ? null : result.rate;
   const error = loading ? null : result.error;
 
   function startAssign(bonusId: number) {
@@ -138,8 +143,8 @@ export function ReferralBonusTab({ playerId }: { playerId: number }) {
       <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/20 px-3 py-2">
         <Gift className="h-4 w-4 text-muted-foreground" />
         <span className="text-[12px] text-muted-foreground">
-          20% of each downline&apos;s <b>first</b> deposit, earned once per
-          downline.
+          {rate === null ? "Earned on" : `${rate}% of`} each downline&apos;s{" "}
+          <b>first</b> deposit, once per downline.
         </span>
         {pendingTotal > 0 && (
           <span className="ml-auto text-[12px]">

@@ -164,7 +164,13 @@ export const botEventLevelEnum = pgEnum("bot_event_level", [
  * kiosk balance, re-read a provider back-office) belongs in the same queue and
  * should not need a second table.
  */
-export const botCommandEnum = pgEnum("bot_command", ["crawl_bank"]);
+export const botCommandEnum = pgEnum("bot_command", [
+  "crawl_bank",
+  // Read one player's balance in one game. Moves nothing.
+  "check_balance",
+  // Open a new player account in one game; the CRM links the username.
+  "create_player",
+]);
 
 /**
  * An on-demand command's lifecycle:
@@ -1907,6 +1913,9 @@ export const botHealth = pgTable("bot_health", {
 export const botEvents = pgTable("bot_events", {
   event_id: serial("event_id").primaryKey(),
   bot_id: varchar("bot_id", { length: 80 }).notNull(),
+  // The casino of the key that posted it, never what the agent says. Null =
+  // not known, so only an unrestricted reader is shown it.
+  company_entity_id: integer("company_entity_id").references(() => entities.entity_id),
   level: botEventLevelEnum("level").notNull().default("info"),
   // Short machine-readable tag, e.g. "transfer.claimed", "login.failed".
   event: varchar("event", { length: 80 }).notNull(),
@@ -1926,7 +1935,7 @@ export const botEvents = pgTable("bot_events", {
   created_at: timestamp("created_at", { withTimezone: true, mode: "string" })
     .notNull()
     .defaultNow(),
-});
+}, (t) => [index("bot_events_casino_idx").on(t.company_entity_id, t.event_id)]);
 
 /**
  * On-demand work the CRM has asked the agent to do — a queue of one-off jobs,
@@ -1947,6 +1956,13 @@ export const botCommands = pgTable("bot_commands", {
   command_id: serial("command_id").primaryKey(),
   command: botCommandEnum("command").notNull(),
   status: botCommandStatusEnum("status").notNull().default("pending"),
+  // check_balance / create_player: the player the command is about, and for a
+  // check raised from a withdrawal, that withdrawal.
+  player_id: integer("player_id").references(() => players.player_id),
+  withdrawal_id: integer("withdrawal_id").references(() => withdrawals.withdrawal_id),
+  // The command's inputs: game, game_username, kiosk_id, and for create_player
+  // password / name / tel. The password is blanked once the command ends.
+  params: jsonb("params").$type<Record<string, unknown>>(),
   // Null = every active deposit account in scope. Set to crawl one account.
   bank_account_id: integer("bank_account_id").references(
     () => bankAccounts.account_id,
@@ -2056,6 +2072,12 @@ export const apiKeys = pgTable("api_keys", {
   company_entity_id: integer("company_entity_id").references(
     () => entities.entity_id,
   ),
+  // What the key may call: "bot" = the agent API, which writes;
+  // "support_read" = the read-only support API. Neither works on the other.
+  scope: varchar("scope", { length: 20 })
+    .$type<"bot" | "support_read">()
+    .notNull()
+    .default("bot"),
   // Optional IP allowlist; when non-empty, requests from other IPs are
   // rejected even with a valid key. Requires the agent to have a static egress IP.
   allowed_ips: jsonb("allowed_ips").$type<string[]>(),

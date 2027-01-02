@@ -10,7 +10,7 @@ import {
   verifySessionToken,
   type SessionPayload,
 } from "./session";
-import { getCasinoEpochs, getSessionEpoch } from "@/lib/kill-switch";
+import { getCasinoEpochs, getGroupEpochs, getSessionEpoch, mainCompanyOf } from "@/lib/kill-switch";
 
 export type { SessionPayload };
 
@@ -202,8 +202,12 @@ export async function requireUser(): Promise<AuthedUser> {
   // dead, whatever its own expiry says. `iat` rides in the JWT via
   // setIssuedAt(), in seconds.
   const iatMs = ((session as unknown as { iat?: number }).iat ?? 0) * 1000;
-  const epoch = await getSessionEpoch();
-  if (epoch && iatMs < epoch) {
+  const [epoch, groupEpochs] = await Promise.all([getSessionEpoch(), getGroupEpochs()]);
+  // Whose group it was only matters to a token older than one of the stops.
+  const outOfGroup =
+    Object.values(groupEpochs).some((at) => iatMs < at) &&
+    iatMs < (groupEpochs[String(await mainCompanyOf(session.entity_id))] ?? 0);
+  if ((epoch && iatMs < epoch) || outOfGroup) {
     throw new AuthError(401, "Signed out by an administrator — please sign in again");
   }
   const user = await resolveScope(session);

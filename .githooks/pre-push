@@ -1,0 +1,4 @@
+#!/bin/sh
+# Types and lint before anything leaves this machine. Turn on once per clone:
+#   git config core.hooksPath .githooks
+exec pnpm check

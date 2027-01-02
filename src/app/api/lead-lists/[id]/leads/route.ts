@@ -41,7 +41,7 @@ export async function POST(
         .where(eq(leadLists.list_id, listId))
         .for("update");
       if (!list) throw new AuthError(404, "List not found");
-      if (user.role !== "super_admin" && !user.ownedEntityIds?.includes(list.owner_leader_entity_id)) {
+      if (user.ownedEntityIds !== null && !user.ownedEntityIds.includes(list.owner_leader_entity_id)) {
         throw new AuthError(403, "That list is outside your scope");
       }
 

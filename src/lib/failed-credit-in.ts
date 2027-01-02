@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { referralBonuses, transactions } from "@/db/schema";
+import { isCreditIn } from "@/lib/credit-in";
 
 type Txn = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -28,10 +29,12 @@ export async function releaseFailedCreditIn(
     player_id: number;
     from_game: string;
     to_game: string;
+    from_game_username: string | null;
+    to_game_username: string | null;
   },
   reason: string,
 ): Promise<{ bonuses: number; freeCredits: number }> {
-  if (transfer.from_game.toLowerCase() !== transfer.to_game.toLowerCase()) {
+  if (!isCreditIn(transfer)) {
     return { bonuses: 0, freeCredits: 0 };
   }
 

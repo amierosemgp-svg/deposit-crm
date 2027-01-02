@@ -3,7 +3,7 @@
 import { useMemo, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import { isForfeit } from "@/lib/points-adjustment";
-import { useHydratePlayers } from "@/lib/use-players";
+import { useGameCredits, useHydratePlayers } from "@/lib/use-players";
 import { formatRM, formatShortDateTime, formatRelative } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -95,6 +95,12 @@ export default function WithdrawalsPage() {
   // --- New Withdrawal dialog state ---
   const [newOpen, setNewOpen] = useState(false);
   const [newPlayerId, setNewPlayerId] = useState("");
+  const balanceKnown = useGameCredits(
+    useMemo(
+      () => [...withdrawals.map((w) => w.player_id), Number(newPlayerId) || null],
+      [withdrawals, newPlayerId],
+    ),
+  );
   const [newGame, setNewGame] = useState("");
   const [newAmount, setNewAmount] = useState("");
   const [newAll, setNewAll] = useState(false);
@@ -194,6 +200,7 @@ export default function WithdrawalsPage() {
     .sort((a, b) => a.localeCompare(b));
   const newBalance =
     newPlayer && newGame ? getBalance(newPlayer.player_id, newGame) : 0;
+  const newBalanceKnown = balanceKnown(newPlayer?.player_id);
   // "Withdraw all" is sent as a flag, not a number: game_credits is a cache
   // that lags the provider wallet, so turning it into an amount here would ask
   // the agent to pull the stale figure instead of emptying the wallet.
@@ -281,11 +288,13 @@ export default function WithdrawalsPage() {
     setBulkPulling(true);
     let ok = 0;
     let failed = 0;
-    for (const id of pullable) {
-      const res = await pullCredits(id);
-      if (res.ok) ok += 1;
-      else failed += 1;
-    }
+    await useStore.getState().batch(async () => {
+      for (const id of pullable) {
+        const res = await pullCredits(id);
+        if (res.ok) ok += 1;
+        else failed += 1;
+      }
+    });
     setBulkPulling(false);
     setSelectedIds(new Set());
     if (ok > 0)
@@ -668,7 +677,7 @@ export default function WithdrawalsPage() {
                           {w.game_name}
                         </span>
                         <span className="text-[10px] text-muted-foreground whitespace-nowrap">
-                          bal {formatRM(bal)}
+                          bal {balanceKnown(w.player_id) ? formatRM(bal) : "…"}
                         </span>
                       </div>
                     </td>
@@ -892,7 +901,7 @@ export default function WithdrawalsPage() {
               {newPlayer && newGame && (
                 <p className="text-[11px] text-muted-foreground">
                   Last known {newGame} balance:{" "}
-                  <span className="font-medium">{formatRM(newBalance)}</span> — the
+                  <span className="font-medium">{newBalanceKnown ? formatRM(newBalance) : "…"}</span> — the
                   wallet may hold more
 
                 </p>
@@ -922,7 +931,7 @@ export default function WithdrawalsPage() {
                 placeholder={newAll ? "Whatever is in the wallet" : "0.00"}
                 min={0}
               />
-              {newPlayer && newGame && !newAll && newAmt > newBalance && (
+              {newPlayer && newGame && !newAll && newBalanceKnown && newAmt > newBalance && (
                 <p className="text-[11px] text-amber-700 dark:text-amber-400">
                   More than the {formatRM(newBalance)} we last saw — the agent
                   pulls what is actually there.

@@ -33,7 +33,8 @@ export const REFERRAL_PCT_BY_COMPANY_KEY = "referral_bonus_pct_by_company";
 const validPct = (v: unknown): v is number =>
   typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 100;
 
-async function referralPercentage(
+/** The rate a downline's bonus pays at this casino: its own, else the house's. */
+export async function referralPercentage(
   txn: { select: typeof db.select },
   companyEntityId: number | null,
 ): Promise<number> {
@@ -57,8 +58,8 @@ type Txn = Parameters<Parameters<typeof db.transaction>[0]>[0];
  * Bring a downline's referral bonus in line with the facts, whichever order
  * they arrived in.
  *
- * The rule: **the upline earns 20% of the downline's earliest completed deposit
- * that did not carry a welcome bonus.**
+ * The rule: **the upline earns the casino's rate on the downline's earliest
+ * completed deposit that did not carry a welcome bonus.**
  *
  * A first deposit taking the welcome bonus is already being paid for once; the
  * house does not also pay the referrer for it. That does not cancel the

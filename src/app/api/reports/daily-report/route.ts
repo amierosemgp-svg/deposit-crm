@@ -10,7 +10,9 @@ import {
   inBusinessDays,
   RB_AT,
   DEPOSIT_COUNTS,
+  everLedBy,
   parseReportParams,
+  scopeByEntityAsOf,
   scopeByPlayerAsOf,
   scopeDepositsAsOf,
   WITHDRAWAL_COUNTS,
@@ -38,11 +40,27 @@ export async function GET(request: Request) {
     const p = parseReportParams(request.url);
     if ("error" in p) return jsonError(p.error);
 
-    const dw: SQL[] = [...scopeDepositsAsOf(user, sql`d.deposit_date`), DEPOSIT_COUNTS];
+    const scope = scopeDepositsAsOf(user, sql`d.deposit_date`);
+    const dw: SQL[] = [...scope, ...everLedBy(user, sql`d.company_entity_id`), DEPOSIT_COUNTS];
     dw.push(...inBusinessDays(sql`d.deposit_date`, p.from ?? null, p.to ?? null));
     if (p.companyId !== null) dw.push(sql`d.company_entity_id = ${p.companyId}`);
 
-    const ww: SQL[] = [...scopeByPlayerAsOf(user, sql`wd.created_at`), WITHDRAWAL_COUNTS];
+    // A new member has no deposit before this instant. A reader who sees only
+    // some casinos gets the members whose very first deposit was in one of them,
+    // so theirs is checked against any earlier deposit, whoever it was with.
+    const neverBefore = scope.length
+      ? sql`firsts.first_at`
+      : p.from
+        ? sql`(${p.from}::date::timestamp AT TIME ZONE ${BUSINESS_TZ})`
+        : null;
+
+    const playerScope = scopeByPlayerAsOf(user, sql`wd.created_at`);
+    // Only a filter on the member's casino needs the member.
+    const wdPlayers =
+      playerScope.length || p.companyId !== null
+        ? sql`JOIN players pl ON pl.player_id = wd.player_id`
+        : sql``;
+    const ww: SQL[] = [...playerScope, ...everLedBy(user, sql`pl.company_entity_id`), WITHDRAWAL_COUNTS];
     ww.push(...inBusinessDays(sql`wd.created_at`, p.from ?? null, p.to ?? null));
     if (p.companyId !== null) ww.push(sql`pl.company_entity_id = ${p.companyId}`);
 
@@ -52,15 +70,7 @@ export async function GET(request: Request) {
     // mistake was made on is failed, which already took it off sales.
     const fw: SQL[] = [IS_FREE_CREDIT];
     fw.push(...inBusinessDays(sql`t.created_at`, p.from ?? null, p.to ?? null));
-    if (p.companyId !== null) fw.push(sql`t.entity_id = ${p.companyId}`);
-    else if (user.ownedEntityIds !== null) {
-      fw.push(
-        sql`t.entity_id IN (${sql.join(
-          user.ownedEntityIds.map((id) => sql`${id}`),
-          sql`, `,
-        )})`,
-      );
-    }
+    fw.push(...scopeByEntityAsOf(user, p.companyId, sql`t.entity_id`, sql`t.created_at`));
 
     // Recommend bonuses are money out too, and touch no deposit row — left out,
     // the result is overstated by everything ever paid to an upline.
@@ -69,37 +79,49 @@ export async function GET(request: Request) {
     if (p.to) rw.push(sql`${businessDay(RB_AT)} <= ${p.to}::date`);
     if (p.companyId !== null) rw.push(sql`up.company_entity_id = ${p.companyId}`);
 
-    // The instant this row's day ends, MYT. The balance line compares each
-    // movement's own column with it, so the indexes serve the lookups; taking
-    // businessDay() of every row read whole tables once per day of the report.
-    const dayEnd = sql`((s.day + 1)::timestamp AT TIME ZONE ${BUSINESS_TZ})`;
+    // Bank accounts whose movements make up the balance line. Every day it is
+    // asked for comes from a row above, each already judged by its own date.
+    const bankScope = all(scopeByEntityAsOf(user, p.companyId, sql`ba.entity_id`, null));
 
-    // Bank accounts whose movements make up the balance line.
-    const bankScope =
-      p.companyId !== null
-        ? sql`ba.entity_id = ${p.companyId}`
-        : user.ownedEntityIds !== null
-          ? sql`ba.entity_id IN (${sql.join(
-              user.ownedEntityIds.map((id) => sql`${id}`),
-              sql`, `,
-            )})`
-          : sql`true`;
+    // Every movement the balance line winds back, totalled per day in one pass.
+    // Summing "everything since" from the rows themselves, once per day of the
+    // report, read the whole month's deposits thirty times over.
+    const inScope = (account: SQL) =>
+      sql`${account} IN (SELECT ba.account_id FROM bank_accounts ba WHERE ${bankScope})`;
+    const movesOf = (kind: string, table: SQL, at: SQL, amount: SQL, where: SQL) => sql`
+        SELECT ${sql.raw(`'${kind}'`)} AS kind, ${businessDay(at)} AS day, sum(${amount}) AS amount
+          FROM ${table}
+         WHERE ${all([where, ...inBusinessDays(at, p.from ?? null, null)])}
+         GROUP BY 2`;
+    const movedSince = (kind: string) =>
+      sql`coalesce((sum(m.amount) FILTER (WHERE m.kind = ${sql.raw(`'${kind}'`)}))::float8, 0)`;
 
     const res = await db.execute(sql`
-      WITH dep AS (
+      WITH pd AS MATERIALIZED (
+        -- Each member's deposits per day. The day totals and the new players
+        -- both read this, so the deposits themselves are read once.
+        -- The "+ 0" keeps the planner off the (player, date) index: walking a
+        -- month of every casino in member order is a random read per row.
         SELECT ${businessDay(sql`d.deposit_date`)}                 AS day,
-               coalesce(sum(d.deposit_amount), 0)::float8          AS deposits,
-               coalesce(sum(d.bonus_amount), 0)::float8            AS bonus,
-               count(DISTINCT d.player_id)::int                    AS ap
+               d.player_id + 0                                     AS player_id,
+               sum(d.deposit_amount)                               AS deposits,
+               sum(d.bonus_amount)                                 AS bonus,
+               min(d.deposit_date)                                 AS first_at
           FROM deposits d
-          LEFT JOIN players pl ON pl.player_id = d.player_id
          WHERE ${all(dw)}
+         GROUP BY 1, 2
+      ), dep AS (
+        SELECT day,
+               coalesce(sum(deposits), 0)::float8                  AS deposits,
+               coalesce(sum(bonus), 0)::float8                     AS bonus,
+               count(player_id)::int                               AS ap
+          FROM pd
          GROUP BY 1
       ), wdr AS (
         SELECT ${businessDay(sql`wd.created_at`)}                  AS day,
                coalesce(sum(wd.credit_pulled_amount), 0)::float8   AS withdrawals
           FROM withdrawals wd
-          JOIN players pl ON pl.player_id = wd.player_id
+          ${wdPlayers}
          WHERE ${all(ww)}
          GROUP BY 1
       ), fc AS (
@@ -122,23 +144,15 @@ export async function GET(request: Request) {
         -- Read as: members who deposited inside the window and never before
         -- it. Same members as taking everyone's first deposit, but over the
         -- window's rows rather than the whole table.
-        SELECT first_day AS day, count(*)::int AS np FROM (
-          SELECT d.player_id,
-                 min(${businessDay(sql`d.deposit_date`)}) AS first_day
-            FROM deposits d
-           WHERE ${all([
-             DEPOSIT_COUNTS,
-             sql`d.player_id IS NOT NULL`,
-             ...inBusinessDays(sql`d.deposit_date`, p.from ?? null, p.to ?? null),
-           ])}
-           GROUP BY 1
-        ) firsts
+        SELECT ${businessDay(sql`firsts.first_at`)} AS day, count(*)::int AS np
+          FROM (SELECT player_id, min(first_at) AS first_at FROM pd
+                 WHERE player_id IS NOT NULL GROUP BY 1) firsts
          WHERE ${
-           p.from
+           neverBefore
              ? sql`NOT EXISTS (
                  SELECT 1 FROM deposits d
                   WHERE d.player_id = firsts.player_id AND ${DEPOSIT_COUNTS}
-                    AND d.deposit_date < (${p.from}::date::timestamp AT TIME ZONE ${BUSINESS_TZ}))`
+                    AND d.deposit_date < ${neverBefore})`
              : sql`true`
          }
          GROUP BY 1
@@ -147,6 +161,43 @@ export async function GET(request: Request) {
         UNION SELECT day FROM wdr
         UNION SELECT day FROM fc
         UNION SELECT day FROM rec
+      ), moves AS (
+        ${sql.join(
+          [
+            movesOf("deposit", sql`deposits d2`, sql`d2.deposit_date`, sql`d2.deposit_amount`,
+              sql`d2.status <> 'failed' AND ${inScope(sql`d2.received_into_account_id`)}`),
+            movesOf("withdrawal", sql`withdrawals w2`, sql`w2.created_at`, sql`w2.credit_pulled_amount`,
+              sql`w2.status = 'paid' AND ${inScope(sql`w2.paid_from_account_id`)}`),
+            movesOf("cash_out", sql`bank_cash_outs c2`, sql`c2.occurred_at`, sql`c2.amount`,
+              inScope(sql`c2.account_id`)),
+            // Expenses paid out of these accounts move the balance too, so
+            // winding back past one has to add it in like any other payment.
+            movesOf("expense", sql`expenses e2`, sql`e2.expense_date`, sql`e2.amount`,
+              inScope(sql`e2.paid_from_account_id`)),
+            // Salaries likewise: paid after a day took money out, and a
+            // reversal after it put the money back.
+            movesOf("salary", sql`salary_payments sp2`, sql`sp2.paid_at`, sql`sp2.net_amount`,
+              inScope(sql`sp2.paid_from_account_id`)),
+            movesOf("salary_back", sql`salary_payments sp3`, sql`sp3.reversed_at`, sql`sp3.net_amount`,
+              sql`sp3.status = 'reversed' AND ${inScope(sql`sp3.paid_from_account_id`)}`),
+          ],
+          sql` UNION ALL `,
+        )}
+      ), bal AS (
+        -- Today's balance wound back through everything that has moved since
+        -- the end of each day.
+        SELECT s.day,
+               (SELECT coalesce(sum(ba.current_balance), 0)::float8
+                  FROM bank_accounts ba WHERE ${bankScope})
+               - ${movedSince("deposit")}
+               + ${movedSince("withdrawal")}
+               + ${movedSince("cash_out")}
+               + ${movedSince("expense")}
+               + ${movedSince("salary")}
+               - ${movedSince("salary_back")}                      AS bank_balance
+          FROM days s
+          LEFT JOIN moves m ON m.day > s.day
+         GROUP BY s.day
       )
       SELECT s.day,
              coalesce(dep.deposits, 0)      AS deposits,
@@ -167,48 +218,14 @@ export async function GET(request: Request) {
                  - coalesce(rec.recommend, 0)
                  - coalesce(fc.free_credit, 0))
                OVER (ORDER BY s.day)                               AS sales_cumulative,
-             -- Today's balance wound back through everything that has moved
-             -- since the end of this day.
-             (SELECT coalesce(sum(ba.current_balance), 0)::float8
-                FROM bank_accounts ba WHERE ${bankScope})
-             - coalesce((SELECT sum(d2.deposit_amount)::float8 FROM deposits d2
-                          WHERE d2.status <> 'failed'
-                            AND d2.deposit_date >= ${dayEnd}
-                            AND d2.received_into_account_id IN
-                                (SELECT ba.account_id FROM bank_accounts ba WHERE ${bankScope})), 0)
-             + coalesce((SELECT sum(w2.credit_pulled_amount)::float8 FROM withdrawals w2
-                          WHERE w2.status = 'paid'
-                            AND w2.created_at >= ${dayEnd}
-                            AND w2.paid_from_account_id IN
-                                (SELECT ba.account_id FROM bank_accounts ba WHERE ${bankScope})), 0)
-             + coalesce((SELECT sum(c2.amount)::float8 FROM bank_cash_outs c2
-                          WHERE c2.occurred_at >= ${dayEnd}
-                            AND c2.account_id IN
-                                (SELECT ba.account_id FROM bank_accounts ba WHERE ${bankScope})), 0)
-             -- Expenses paid out of these accounts move the balance too, so
-             -- winding back past one has to add it in like any other payment.
-             + coalesce((SELECT sum(e2.amount)::float8 FROM expenses e2
-                          WHERE e2.expense_date >= ${dayEnd}
-                            AND e2.paid_from_account_id IN
-                                (SELECT ba.account_id FROM bank_accounts ba WHERE ${bankScope})), 0)
-             -- Salaries likewise: paid after this day took money out, and a
-             -- reversal after this day put it back.
-             + coalesce((SELECT sum(sp2.net_amount)::float8 FROM salary_payments sp2
-                          WHERE sp2.paid_at >= ${dayEnd}
-                            AND sp2.paid_from_account_id IN
-                                (SELECT ba.account_id FROM bank_accounts ba WHERE ${bankScope})), 0)
-             - coalesce((SELECT sum(sp3.net_amount)::float8 FROM salary_payments sp3
-                          WHERE sp3.status = 'reversed'
-                            AND sp3.reversed_at >= ${dayEnd}
-                            AND sp3.paid_from_account_id IN
-                                (SELECT ba.account_id FROM bank_accounts ba WHERE ${bankScope})), 0)
-                                                                    AS bank_balance
+             bal.bank_balance
         FROM days s
         LEFT JOIN dep ON dep.day = s.day
         LEFT JOIN wdr ON wdr.day = s.day
         LEFT JOIN fc  ON fc.day  = s.day
         LEFT JOIN rec ON rec.day = s.day
         LEFT JOIN np  ON np.day  = s.day
+        LEFT JOIN bal ON bal.day = s.day
        ORDER BY s.day`);
 
     const rows = res.rows as unknown as {

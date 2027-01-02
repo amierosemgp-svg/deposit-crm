@@ -1,5 +1,5 @@
-import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
-import { csCutoff } from "@/lib/report-sql";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { csViewWhere } from "@/lib/cs-limits";
 import { z } from "zod";
 import { db } from "@/db";
 import { players, transactions } from "@/db/schema";
@@ -103,9 +103,9 @@ export async function GET() {
           : sql`false`,
       );
     }
-    // CS agents' look-back window, matching the rest of the sheet.
-    const cutoff = csCutoff(user);
-    if (cutoff) conds.push(gte(transactions.created_at, cutoff));
+    // CS agents' look-back window, per casino, matching the rest of the sheet.
+    const csView = await csViewWhere(user, transactions.entity_id, transactions.created_at);
+    if (csView) conds.push(csView);
 
     const rows = await db
       .select()

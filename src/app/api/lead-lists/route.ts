@@ -15,7 +15,7 @@ import { jsonError } from "@/lib/api-helpers";
  * GET /api/lead-lists — every lead list the user may see, with its lead count
  * and, per company it's been distributed to, the conversion so far.
  *
- * Super-admin sees all; a company leader sees the lists they own.
+ * A super admin sees their own group's; a company leader the lists they own.
  */
 export async function GET() {
   try {
@@ -27,7 +27,7 @@ export async function GET() {
     const lists = await db.select().from(leadLists).orderBy(desc(leadLists.created_at));
     // A leader only owns lists under their own leader entity.
     const visible =
-      user.role === "super_admin"
+      user.ownedEntityIds === null
         ? lists
         : lists.filter((l) => user.ownedEntityIds?.includes(l.owner_leader_entity_id));
 
@@ -107,7 +107,7 @@ export async function POST(request: Request) {
     if (!leader || leader.entity_type !== "leader") {
       return jsonError("Owner must be a leader");
     }
-    if (user.role !== "super_admin" && !user.ownedEntityIds?.includes(leader.entity_id)) {
+    if (user.ownedEntityIds !== null && !user.ownedEntityIds.includes(leader.entity_id)) {
       throw new AuthError(403, "That leader is outside your scope");
     }
 

@@ -1,5 +1,7 @@
 // Shapes mirror the API/DB (see src/db/schema.ts).
 
+import type { CsLimitMap } from "@/lib/cs-limits-shared";
+
 export type UserRole = "super_admin" | "company_leader" | "cs_agent" | "viewer";
 
 export type EntityType = "main_company" | "leader" | "company" | "cs";
@@ -236,7 +238,7 @@ export type BotHealth = {
 export const BOT_ONLINE_MS = 90 * 1000;
 
 /** What the CRM can ask the agent to go and do on demand. */
-export type BotCommandName = "crawl_bank";
+export type BotCommandName = "crawl_bank" | "check_balance" | "create_player";
 
 export type BotCommandStatus =
   | "pending"
@@ -260,6 +262,11 @@ export type BotCommand = {
   bank_account_id?: number | null;
   /** Null = unscoped — crawl every company. */
   company_entity_id?: number | null;
+  /** check_balance / create_player: the player it is about. */
+  player_id?: number | null;
+  withdrawal_id?: number | null;
+  /** The command's inputs (game, game_username, kiosk_id…). Never the password. */
+  params?: Record<string, unknown> | null;
   requested_by_user_id?: number | null;
   bot_id?: string | null;
   /** Whatever the agent reported: accounts_crawled, transactions_found, … */
@@ -744,6 +751,8 @@ export type Expense = {
 
 export type ServerSettings = {
   transfer_auto_confirm_hours?: number;
+  /** Per casino: how far back its CS see, and may still edit (lib/cs-limits-shared). */
+  cs_limits_by_company?: CsLimitMap;
   /**
    * Smallest balance a player may withdraw against, in RM, measured *excluding*
    * bonus credit. 0 or absent disables the check.
