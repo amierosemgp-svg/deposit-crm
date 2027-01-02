@@ -23,6 +23,7 @@ customers: never commit it, a dump of it, or a screenshot.
 | `bot-feed.mjs` | the bot's live feed gives an admin of each main company, a leader and a CS only events from casinos they may see, and so do the system log, the agent's own read and the support API |
 | `leader-delete.mjs` | a leader deletes what their own CS recorded on Clear Bank, Expenses, Claims and Leader Transfer; another leader or desk can't, nor a leader an admin's row |
 | `recommend-rate.mjs` | the Recommend Bonus tab states the casino's own rate, or the house rate when it has none |
+| `leader-rate.mjs` | a leader sets the recommend rate of their own casinos and no other; pending bonuses follow, assigned ones stay; two leaders saving at once both keep theirs; CS are refused |
 | `menu.mjs` | on narrow screens the top bar opens the menu as a drawer and keeps every control in reach, for an admin and for CS. `E2E_SHOTS=<folder>` saves screenshots |
 
 Each test that moves money gets its own casino. Two sharing one would read
