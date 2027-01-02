@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { isCreditIn } from "@/lib/credit-in";
+import { withHolder } from "@/lib/payout-account";
 import { applyDepositPatch, POLL_MS, useStore, type DepositPatch, type MutationResult } from "@/lib/store";
 import { bonusOn } from "@/lib/bonus-math";
 import { restoreDrafts } from "@/lib/sheet-rows";
@@ -1357,9 +1358,9 @@ export default function TransactionsPage() {
         bank: { label: "Bank", width: 110, entry: true, options: banks, dropdown: true, placeholder: "bank" },
         account: { label: "Bank Account", width: 150, entry: true, dropdown: true, placeholder: "account no." },
         // Whose account the money is going to. Withdrawals don't store a
-        // holder, so it's read off the player's saved accounts — derived,
-        // and there to be checked against the payout before it's sent.
-        holder: { label: "Account Holder", width: 160 },
+        // holder: it fills from the player's saved accounts, and a name typed
+        // here is saved to them along with the withdrawal.
+        holder: { label: "Account Holder", width: 160, entry: true, placeholder: "account holder" },
         // Which of OUR accounts the money leaves. The three columns before it
         // are the player's — where the payout goes — and none of them says
         // what to deduct, so a paid withdrawal moved no balance at all.
@@ -1699,9 +1700,10 @@ export default function TransactionsPage() {
         /**
          * Keep the payout cells telling one story.
          *
-         * Holder is derived, never typed, so it re-reads off the player's
-         * saved accounts whenever the bank or the number changes — it can't
-         * sit stale beside a different account. And the two identifying cells
+         * Holder re-reads off the player's saved accounts whenever the bank
+         * or the number changes — it can't sit stale beside a different
+         * account. Only a name CS typed stays, on a number not on file. And
+         * the two identifying cells
          * follow each other: a number identifies an account outright, so the
          * bank follows it; a bank with a single account on file brings its
          * number along. The row must never name one bank and another bank's
@@ -1714,6 +1716,15 @@ export default function TransactionsPage() {
           const bankBefore = prev[i]?.[c.bank]?.trim() ?? "";
           const acctBefore = prev[i]?.[c.account]?.trim() ?? "";
           const accounts = pl.bank_accounts ?? [];
+          const holderNow = out[c.holder]?.trim() ?? "";
+          // Typed or pasted, rather than filled in for the account before this.
+          const typedHolder =
+            holderNow !== (prev[i]?.[c.holder]?.trim() ?? "") ||
+            !accounts.some(
+              (b) => b.account_number.trim() === acctBefore && b.account_holder.trim() === holderNow,
+            )
+              ? holderNow
+              : "";
 
           if (acctNow !== acctBefore) {
             const match = accounts.find((b) => b.account_number.trim() === acctNow);
@@ -1721,9 +1732,8 @@ export default function TransactionsPage() {
               out[c.bank] = match.bank_name;
               out[c.holder] = match.account_holder;
             } else {
-              // A number that isn't on file — a one-off payout. Nothing to
-              // vouch for the holder, so say nothing rather than guess.
-              out[c.holder] = "";
+              // A number that isn't on file: only CS can say whose it is.
+              out[c.holder] = typedHolder;
             }
             touched = true;
           } else if (bankNow !== bankBefore) {
@@ -1737,7 +1747,8 @@ export default function TransactionsPage() {
               // Several accounts at that bank, or none on file: the number is
               // CS's to pick, and it's left alone rather than guessed at.
               out[c.holder] =
-                atBank.find((b) => b.account_number.trim() === acctNow)?.account_holder ?? "";
+                accounts.find((b) => b.account_number.trim() === acctNow)?.account_holder ??
+                typedHolder;
             }
             touched = true;
           }
@@ -1753,6 +1764,19 @@ export default function TransactionsPage() {
          */
         const prevPl = prevMember ? playerByCode.get(prevMember) : undefined;
         if (prevPl && prevPl.player_id !== pl.player_id) {
+          // The payout account too: saved with this row, the last member's
+          // account and name would go onto this member's record.
+          if (tab === "withdrawal") {
+            const c = COL.withdrawal;
+            const number = out[c.account]?.trim() ?? "";
+            const has = (who: typeof pl) =>
+              (who.bank_accounts ?? []).some((b) => b.account_number.trim() === number);
+            if (number && has(prevPl) && !has(pl)) {
+              out[c.bank] = "";
+              out[c.account] = "";
+              out[c.holder] = "";
+            }
+          }
           const held = (
             who: typeof pl,
             game: string,
@@ -1791,9 +1815,20 @@ export default function TransactionsPage() {
           const c = COL.withdrawal;
           fill(c.username, lastGame?.game_username);
           fill(c.product, lastGame?.game_name);
-          fill(c.bank, lastBank?.bank_name);
-          fill(c.account, lastBank?.account_number);
-          fill(c.holder, lastBank?.account_holder);
+          // One account, whole: a number already typed is not the last one's.
+          const number = out[c.account]?.trim();
+          const bank = out[c.bank]?.trim().toLowerCase();
+          // Nor is it, when the bank or name already typed is a different one.
+          const name = out[c.holder]?.trim();
+          const payTo = number
+            ? pl.bank_accounts?.find((b) => b.account_number.trim() === number)
+            : (!bank || bank === lastBank?.bank_name.trim().toLowerCase()) &&
+                (!name || name === lastBank?.account_holder.trim())
+              ? lastBank
+              : undefined;
+          fill(c.bank, payTo?.bank_name);
+          fill(c.account, payTo?.account_number);
+          fill(c.holder, payTo?.account_holder);
         } else if (tab === "freecredit") {
           const c = COL.freecredit;
           fill(c.username, lastGame?.game_username);
@@ -2823,6 +2858,7 @@ export default function TransactionsPage() {
       const mode = parseMode(d[c.mode]);
       if (!mode.ok) return mode;
       const remark = (d[c.remark2] ?? "").trim();
+      const holder = (d[c.holder] ?? "").trim();
       const paidCell = (d[c.paidfrom] ?? "").trim();
       // "Forfeit" in Paid From: the points come back to the kiosk, nobody is
       // paid, no bank moves, and no withdrawal total counts it.
@@ -2858,6 +2894,12 @@ export default function TransactionsPage() {
       // so was easy to miss. An ALL row still waits: nobody knows the figure.
       if (mode.skip_bot && !all && !paidFrom)
         return { ok: false, error: "Fill Paid From — the account the money left from" };
+      if (holder && !account.trim())
+        return { ok: false, error: "Fill Bank Account — the holder's name is saved against it" };
+      // Sent only when it says something new, so a name another desk has just
+      // corrected isn't put back by a row that filled in the old one.
+      const newHolder =
+        withHolder(player.bank_accounts, { bank, number: account, holder }) !== null;
       return {
         ok: true,
         payload: {
@@ -2869,6 +2911,7 @@ export default function TransactionsPage() {
           ...(all ? { withdraw_all: true } : { requested_amount: amt }),
           ...(bank.trim() ? { bank_name: bank.trim() } : {}),
           ...(account.trim() ? { bank_account_number: account.trim() } : {}),
+          ...(newHolder ? { bank_account_holder: holder } : {}),
           ...(remark ? { remark } : {}),
           ...(assign ? { assign_to_me: true } : {}),
         },
@@ -5075,7 +5118,19 @@ export default function TransactionsPage() {
     }
     setCommitErrors(failures);
     setSaving(false);
-    await Promise.all([refresh(), loadLedgers(), reloadRows(tab, { after: newestId })]);
+    // A holder saved with the row is on the member, which a refresh doesn't
+    // re-read — and the saved row's cell reads it from there.
+    const renamed = jobs
+      .filter((j) => succeeded.has(j.i) && j.parsed.payload.bank_account_holder)
+      .map((j) => j.d[COL.withdrawal.member].trim());
+    await Promise.all([
+      refresh(),
+      loadLedgers(),
+      reloadRows(tab, { after: newestId }),
+      ...(renamed.length
+        ? [playersByCode([...new Set(renamed)], { companyId: selectedCompanyId })]
+        : []),
+    ]);
     const failed = jobs.length - succeeded.size;
     const noun = {
       deposit: "deposit",
