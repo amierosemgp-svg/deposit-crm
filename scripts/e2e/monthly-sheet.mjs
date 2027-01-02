@@ -28,6 +28,7 @@ const [mine, theirs] = [await adminOf(roots[0]), await adminOf(roots[1])];
 
 const leader = await entity(roots[0], "leader", "E2E Sheet Leader");
 const casino = await entity(leader, "company", "E2E Sheet Casino");
+await entity(leader, "company", "E2E Sheet Two");
 const desk = await entity(casino, "cs", "E2E Sheet CS");
 await q("insert into company_leaders (company_entity_id, leader_entity_id, valid_from) values ($1, $2, '2020-01-01')", [casino, leader]);
 const person = async (role, entity_id) =>
@@ -84,13 +85,28 @@ shows(await sheet(), "Costing", -245);
 // --- a month with no salary says so ---
 const unpaid = (sections) => line(sections, "NETT Profit").warn?.[0];
 ok("NETT says no salary is recorded", unpaid(s) === "no salary recorded", unpaid(s));
-await insert("salary_payments", {
-  user_id: people.CS, company_entity_id: casino, period_month: MONTH, hours_worked: 1, days_worked: 1,
-  base_amount: 100, net_amount: 100, status: "paid", recorded_by_user_id: mine,
-});
+const pay = (period_month, net_amount, carried_forward = 0) =>
+  insert("salary_payments", {
+    user_id: people.CS, company_entity_id: casino, period_month, hours_worked: 1, days_worked: 1,
+    base_amount: 100, net_amount, carried_forward, status: "paid", recorded_by_user_id: mine,
+  });
+const adjust = (kind, amount, salary_id) =>
+  insert("salary_adjustments", { user_id: people.CS, company_entity_id: casino, kind, amount, reason: "E2E", occurred_at: AT, salary_id });
+// RM 100 earned, RM 130 already handed over as an advance: nothing left to
+// pay, RM 30 carried to April. The month still cost RM 100.
+const march = await pay(MONTH, 0, 30);
+await adjust("advance", -130, march.salary_id);
 s = await sheet();
+shows(s, "Salaries", -100);
 shows(s, "NETT Profit", 1200);
-ok("and stops once one is", !unpaid(s), unpaid(s));
+ok("and stops once one is, even with nothing left to pay", !unpaid(s), unpaid(s));
+// April: RM 100 earned, RM 30 of it carried from March. No games that month.
+const aprilSheet = async () => buildSheet((await call("GET", path(leader).replace(MONTH, "2020-04"))).json);
+await insert("expenses", { category: "other", description: "E2E", amount: 5, recorded_by_user_id: mine, company_entity_id: casino, expense_date: "2020-04-15" });
+ok("a month with costs but no games still says no salary", unpaid(await aprilSheet()) === "no salary recorded");
+const april = await pay("2020-04", 70);
+await adjust("carry", -30, april.salary_id);
+shows(await aprilSheet(), "Salaries", -100);
 
 // --- the leader bonus waits for the owner's rules ---
 ok("no leader bonus on the sheet", !s.some((x) => x.title === "Leader bonus"));
@@ -119,6 +135,7 @@ for (const [role, id] of Object.entries(people)) {
 shows(await sheet(), "Costing", -245);
 
 // --- the page: pick the leader, the month, and set a rate ---
+await q("delete from salary_adjustments where company_entity_id = $1", [casino]);
 await q("delete from salary_payments where company_entity_id = $1", [casino]);
 const { browser, page, errors, until } = await openBrowser({ userId: mine, width: 1400 });
 await page.goto(`${BASE}/monthly-sheet`);
@@ -133,6 +150,14 @@ if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-dialog.
 await page.getByRole("button", { name: "Save" }).click();
 ok("a rate set on the page changes the sheet", await until(async () => (await row("NETT Profit").innerText()).includes("1,275.00")), await row("NETT Profit").innerText());
 if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}.png`, fullPage: true });
+// A bad rate on one casino must not leave another one's saved behind it.
+await page.getByRole("button", { name: "Costing" }).click();
+await page.getByLabel("E2E Sheet Casino costing %").fill("50");
+await page.getByLabel("E2E Sheet Two costing %").fill("150");
+await page.getByRole("button", { name: "Save" }).click();
+ok("a bad rate is refused on the page", await until(async () => /must be 0–100/.test(await page.locator("[data-sonner-toast]").allInnerTexts().then((t) => t.join()))));
+const rate = (await one("select costing_pct::float8 r from entities where entity_id = $1", [casino])).r;
+ok("and nothing else is saved", rate === 20, `got ${rate}`);
 ok("no errors on the page", !errors.length, errors.join("; "));
 await browser.close();
 await finish();

@@ -22,29 +22,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { currentMonth } from "@/components/staff-pay/use-staff-pay";
 import { useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import {
   DEFAULT_COSTING_PCT,
   GAME_COSTING_PCT,
   buildSheet,
+  monthMinus,
   round2,
   sum,
   type Line,
   type MonthlySheetData,
 } from "@/lib/monthly-sheet";
-
-function currentMonth() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-}
-
-/** "2026-09" shifted by n months. */
-function shiftMonth(month: string, n: number) {
-  const [y, m] = month.split("-").map(Number);
-  const d = new Date(y, m - 1 + n, 1);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-}
 
 function monthLabel(month: string) {
   const [y, m] = month.split("-").map(Number);
@@ -79,20 +69,30 @@ function CostingSettings({
   onSaved: () => void;
 }) {
   const [draft, setDraft] = useState(() =>
-    data.casinos.map((c) => ({ id: c.entity_id, name: c.name, costing: String(c.costing_pct ?? "") })),
+    data.casinos.map((c) => ({
+      id: c.entity_id,
+      name: c.name,
+      costing: String(c.costing_pct ?? ""),
+      // A number input reports text it can't read as "", which here would mean
+      // "use the house rates".
+      unreadable: false,
+    })),
   );
   const [saving, setSaving] = useState(false);
 
   async function save() {
+    // All of it checked before any of it is saved.
+    const bad = draft.find((d) => d.unreadable || !(Number(d.costing) >= 0 && Number(d.costing) <= 100));
+    if (bad) {
+      toast.error(`${bad.name}: costing must be 0–100`);
+      return;
+    }
     setSaving(true);
+    let saved = false;
     try {
       for (const d of draft) {
-        const was = data.casinos.find((c) => c.entity_id === d.id)!;
         const costing = d.costing.trim() === "" ? null : Number(d.costing);
-        if (costing !== null && !(costing >= 0 && costing <= 100)) {
-          throw new Error(`${d.name}: costing must be 0–100`);
-        }
-        if (costing === was.costing_pct) continue;
+        if (costing === data.casinos.find((c) => c.entity_id === d.id)?.costing_pct) continue;
         const res = await fetch("/api/reports/monthly-sheet", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -102,14 +102,15 @@ function CostingSettings({
           const body = await res.json().catch(() => null);
           throw new Error(`${d.name}: ${body?.error ?? "could not save"}`);
         }
+        saved = true;
       }
       toast.success("Costing saved");
-      onSaved();
       onClose();
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
       setSaving(false);
+      if (saved) onSaved();
     }
   }
 
@@ -136,7 +137,11 @@ function CostingSettings({
                 value={d.costing}
                 aria-label={`${d.name} costing %`}
                 onChange={(e) =>
-                  setDraft((xs) => xs.map((x, j) => (j === i ? { ...x, costing: e.target.value } : x)))
+                  setDraft((xs) =>
+                    xs.map((x, j) =>
+                      j === i ? { ...x, costing: e.target.value, unreadable: e.target.validity.badInput } : x,
+                    ),
+                  )
                 }
               />
             </div>
@@ -277,7 +282,7 @@ export default function MonthlySheetPage() {
             size="icon"
             className="cursor-pointer"
             aria-label="Previous month"
-            onClick={() => setMonth(shiftMonth(month, -1))}
+            onClick={() => setMonth(monthMinus(month, 1))}
           >
             <ChevronLeft className="size-4" />
           </Button>
@@ -300,7 +305,7 @@ export default function MonthlySheetPage() {
             className="cursor-pointer"
             aria-label="Next month"
             disabled={month >= currentMonth()}
-            onClick={() => setMonth(shiftMonth(month, 1))}
+            onClick={() => setMonth(monthMinus(month, -1))}
           >
             <ChevronRight className="size-4" />
           </Button>
@@ -316,6 +321,8 @@ export default function MonthlySheetPage() {
           <Button
             variant="outline"
             className="ml-auto cursor-pointer"
+            // While the next leader loads, `data` is still the last one's.
+            disabled={loading}
             onClick={() => setSettingsOpen(true)}
           >
             <Settings2 className="mr-2 size-4" />

@@ -263,7 +263,7 @@ export type MonthlySheetData = {
   games: Record<number, Record<string, GameFigures>>;
   /** casino id → expense category → amount spent (positive). */
   expenses: Record<number, Record<string, number>>;
-  /** casino id → paid salaries for the month (positive). */
+  /** casino id → what the month's paid salaries cost, advances included (positive). */
   salaries: Record<number, number>;
   // The rest feeds the leader bonus, and is empty while that is off.
   /** casino id → sales (deposits − withdrawals) over this month and the two before. */
@@ -417,7 +417,9 @@ export function buildSheet(data: MonthlySheetData): Section[] {
     kind: "grand",
     // Without its salaries a casino's NETT reads too high.
     warn: ids.map((id) =>
-      data.games[id] && !data.salaries[id] && !data.expenses[id]?.salary ? "no salary recorded" : null,
+      (data.games[id] || data.expenses[id]) && !(id in data.salaries) && !data.expenses[id]?.salary
+        ? "no salary recorded"
+        : null,
     ),
   };
 

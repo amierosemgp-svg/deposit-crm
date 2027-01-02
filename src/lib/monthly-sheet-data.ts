@@ -188,9 +188,17 @@ export async function loadMonthlySheet(
     (allExpenses[r.casino] ??= {})[r.category] = Number(r.amount);
   }
 
+  // What the month's work cost, not what was left to hand over: net_amount is
+  // after advances already paid, so those (and any carried in) go back on, and
+  // an advance this salary couldn't cover belongs to the next one.
   const salRes = await runner.execute(sql`
-    SELECT s.company_entity_id AS casino, coalesce(sum(s.net_amount), 0)::float8 AS amount
+    SELECT s.company_entity_id AS casino,
+           coalesce(sum(s.net_amount - s.carried_forward + coalesce(adv.taken, 0)), 0)::float8 AS amount
       FROM salary_payments s
+      LEFT JOIN LATERAL (
+        SELECT -sum(a.amount) AS taken FROM salary_adjustments a
+         WHERE a.salary_id = s.salary_id AND a.kind IN ('advance', 'carry')
+      ) adv ON true
      WHERE s.status = 'paid' AND s.period_month = ${month}
        AND ${inList(sql`s.company_entity_id`, readIds)}
      GROUP BY 1`);
