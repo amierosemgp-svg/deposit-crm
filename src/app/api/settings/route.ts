@@ -31,15 +31,6 @@ const schema = z.object({
    * locks out the whole desk at once.
    */
   device_policy: z.enum(["off", "enforce"]).optional(),
-  /**
-   * The recommend (referral) bonus rate per casino, {"<company id>": 20}. A
-   * casino left out pays the house rate. Sent whole: a casino removed from the
-   * map goes back to the house rate. Only the admin's own casinos are read from
-   * it; the other main company's rates stay as stored.
-   */
-  referral_bonus_pct_by_company: z
-    .record(z.string().regex(/^\d+$/), z.number().gt(0, "Rate must be above 0").max(100, "Rate can't exceed 100"))
-    .optional(),
 });
 
 const KEYS = [
@@ -49,7 +40,6 @@ const KEYS = [
   "banks",
   "rebate_cutoffs",
   "device_policy",
-  "referral_bonus_pct_by_company",
 ] as const;
 
 /** PATCH /api/settings — super_admin edits system configuration. */
@@ -71,15 +61,6 @@ export async function PATCH(request: Request) {
     const before = Object.fromEntries(
       (await db.select().from(settings)).map((r) => [r.key, r.value]),
     );
-
-    if (patch.referral_bonus_pct_by_company && user.companyIds !== null) {
-      const mine = new Set(user.companyIds.map(String));
-      const stored = (before.referral_bonus_pct_by_company ?? {}) as Record<string, number>;
-      patch.referral_bonus_pct_by_company = Object.fromEntries([
-        ...Object.entries(stored).filter(([id]) => !mine.has(id)),
-        ...Object.entries(patch.referral_bonus_pct_by_company).filter(([id]) => mine.has(id)),
-      ]);
-    }
 
     for (const key of KEYS) {
       const value = patch[key];

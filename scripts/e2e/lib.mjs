@@ -57,6 +57,27 @@ export const admin = async (company) =>
     )
   ).id;
 
+/** A leader of this casino, and a leader who shares none of their casinos. Each with one casino they hold. */
+export async function leadersOf(company) {
+  // Everyone's casinos, as the app works them out: the company they sit on and any granted since.
+  const HELD = `
+    with held as (
+      select u.user_id, u.entity_id home, c.company_entity_id casino
+        from users u
+        join company_leaders c on c.valid_to is null
+         and (c.leader_entity_id = u.entity_id
+              or exists (select 1 from leader_memberships m where m.user_id = u.user_id and m.leader_entity_id = c.leader_entity_id))
+       where u.role = 'company_leader' and u.status = 'active')`;
+  const mine = await one(`${HELD} select user_id id, casino from held where casino = $1 order by 1 limit 1`, [company]);
+  const theirs = await one(
+    `${HELD} select user_id id, min(casino) casino from held
+      where user_id not in (select user_id from held where casino in (select casino from held where user_id = $1))
+      group by 1 order by 1 limit 1`,
+    [mine.id],
+  );
+  return { mine, theirs };
+}
+
 /** Call the API as a user, or with other headers (the bot's key). */
 export async function caller(userId, headers) {
   const h = headers ?? { cookie: `crm_session=${await cookieFor(userId)}` };

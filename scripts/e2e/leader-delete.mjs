@@ -4,28 +4,13 @@
  *
  *   leader-delete.mjs <casino id> <a CS of that casino>
  */
-import { admin, caller, finish, memberOf, ok, one, q } from "./lib.mjs";
+import { admin, caller, finish, leadersOf, memberOf, ok, one, q } from "./lib.mjs";
 
 const company = Number(process.argv[2]);
 const csId = Number(process.argv[3]);
 const { bank } = await memberOf(company);
 
-// Everyone's casinos, as the app works them out: the company they sit on and any granted since.
-const HELD = `
-  with held as (
-    select u.user_id, u.entity_id home, c.company_entity_id casino
-      from users u
-      join company_leaders c on c.valid_to is null
-       and (c.leader_entity_id = u.entity_id
-            or exists (select 1 from leader_memberships m where m.user_id = u.user_id and m.leader_entity_id = c.leader_entity_id))
-     where u.role = 'company_leader' and u.status = 'active')`;
-const mine = await one(`${HELD} select user_id id, casino from held where casino = $1 order by 1 limit 1`, [company]);
-const theirs = await one(
-  `${HELD} select user_id id, min(casino) casino from held
-    where user_id not in (select user_id from held where casino in (select casino from held where user_id = $1))
-    group by 1 order by 1 limit 1`,
-  [mine.id],
-);
+const { mine, theirs } = await leadersOf(company);
 const otherCs = await one(
   `select u.user_id id from users u join entities e using (entity_id)
     where u.role = 'cs_agent' and u.status = 'active' and e.parent_entity_id = $1 and u.user_id <> $2

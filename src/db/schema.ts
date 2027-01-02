@@ -1076,8 +1076,8 @@ export const gameAccountPool = pgTable(
  * out by CS: they pick which of the upline's games the credit goes to and
  * whether the agent moves it or they did it by hand.
  *
- * The bonus is a snapshot — deposit_amount and percentage are copied in, so
- * changing the rate later never rewrites what someone already earned.
+ * deposit_amount and percentage are copied in. While the bonus is pending, a
+ * change to the casino's rate moves it too; once assigned, nothing rewrites it.
  */
 export const referralBonuses = pgTable(
   "referral_bonuses",

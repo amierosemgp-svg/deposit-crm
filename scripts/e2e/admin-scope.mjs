@@ -167,10 +167,10 @@ for (const [me, them] of [groups, [...groups].reverse()]) {
   await yes("approve their staff's device", "PATCH", `/api/devices/${me.device}`, { status: "approved" });
   await q("update user_devices set status = 'pending' where device_id = $1", [me.device]);
 
-  // The referral rates are saved as one map, so the other group's ride along.
   const RATES = "referral_bonus_pct_by_company";
   await q("insert into settings (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value", [RATES, { [them.casino]: 20 }]);
-  await yes("save a referral rate", "PATCH", "/api/settings", { [RATES]: { [me.casino]: 15, [them.casino]: 99 } });
+  await refused(`${as}: no referral rate on their casino`, await call("PUT", "/api/settings/recommend-rate", { company_id: them.casino, pct: 99 }));
+  await yes("save a referral rate", "PUT", "/api/settings/recommend-rate", { company_id: me.casino, pct: 15 });
   const rates = (await one("select value from settings where key = $1", [RATES])).value;
   ok(`${as}: saves their own referral rate and leaves the other group's`, rates[me.casino] === 15 && rates[them.casino] === 20, JSON.stringify(rates));
 

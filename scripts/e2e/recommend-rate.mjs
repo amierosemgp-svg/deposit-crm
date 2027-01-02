@@ -3,7 +3,7 @@
  *
  *   recommend-rate.mjs <casino id>
  *
- * Changes this casino's rate, which no other test reads.
+ * Changes this casino's rate; leader-rate.mjs does too, so they run in the same lane.
  */
 import { admin, BASE, caller, finish, ok, one, openBrowser, q } from "./lib.mjs";
 

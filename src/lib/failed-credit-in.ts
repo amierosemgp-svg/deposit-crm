@@ -1,7 +1,8 @@
 import { and, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { referralBonuses, transactions } from "@/db/schema";
+import { players, referralBonuses, transactions } from "@/db/schema";
 import { isCreditIn } from "@/lib/credit-in";
+import { lockRecommendRate, repricePendingBonuses } from "@/lib/referral";
 
 type Txn = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -15,7 +16,8 @@ type Txn = Parameters<Parameters<typeof db.transaction>[0]>[0];
  * points no member received (bonuses #103 and #104, 44 points, 27 Oct).
  *
  *   recommend bonus  back to pending, unlinked from the transfer, so it shows
- *                    on the Recommend Bonus page to be paid again
+ *                    on the Recommend Bonus page to be paid again, at the
+ *                    casino's rate now
  *   free credit      its row marked failed, so it stays on the sheet as Failed
  *                    and drops out of every free-credit total
  *
@@ -68,6 +70,15 @@ export async function releaseFailedCreditIn(
         reason,
       },
     });
+    // The rate may have changed while the agent had it; pending pays today's.
+    const [downline] = await txn
+      .select({ company: players.company_entity_id })
+      .from(players)
+      .where(eq(players.player_id, b.downline_player_id));
+    if (downline) {
+      await lockRecommendRate(txn, downline.company, "read");
+      await repricePendingBonuses(txn, downline.company, b.bonus_id);
+    }
   }
 
   const marked = await txn

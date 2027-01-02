@@ -379,7 +379,7 @@ type Store = {
   /** Hand a pending referral bonus to the upline as game credit. */
   assignReferralBonus: (
     bonusId: number,
-    input: { game_name: string; skip_bot?: boolean; note?: string },
+    input: { game_name: string; skip_bot?: boolean; note?: string; expected_amount?: number },
   ) => Promise<MutationResult>;
   createPlayer: (input: {
     username: string;
@@ -682,7 +682,6 @@ type Store = {
     rebate_cutoffs?: ServerSettings["rebate_cutoffs"];
     banks?: string[];
     device_policy?: ServerSettings["device_policy"];
-    referral_bonus_pct_by_company?: Record<string, number>;
   }) => Promise<MutationResult>;
 
   uploadFile: (file: File) => Promise<{ ok: boolean; url?: string; error?: string }>;
