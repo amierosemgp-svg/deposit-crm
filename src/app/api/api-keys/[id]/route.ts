@@ -12,12 +12,25 @@ function requireAdmin(user: Awaited<ReturnType<typeof requireUser>>) {
   }
 }
 
+/** A key of the admin's own casinos, or an older one with no casino. Another group's answers as if it didn't exist. */
+async function loadKey(user: Awaited<ReturnType<typeof requireUser>>, id: number) {
+  const [key] = await db.select().from(apiKeys).where(eq(apiKeys.key_id, id));
+  const theirs =
+    key &&
+    (key.company_entity_id === null ||
+      user.companyIds === null ||
+      user.companyIds.includes(key.company_entity_id));
+  if (!theirs) throw new AuthError(404, "Key not found");
+  return key;
+}
+
 const patchSchema = z.object({
   label: z.string().min(2).max(80).optional(),
   status: z.enum(["active", "inactive"]).optional(), // inactive = revoked
   allowed_ips: z.array(z.string()).nullable().optional(),
-  // Re-scope a key already handed out: a casino (company entity) or null for
-  // full access. Saves re-issuing the key to the bot team.
+  // Re-scope a key already handed out to another of the admin's casinos. Saves
+  // re-issuing the key to the bot team. Null is refused below, unless the key
+  // has no casino already.
   company_entity_id: z.number().int().positive().nullable().optional(),
 });
 
@@ -34,7 +47,15 @@ export async function PATCH(
     if (!parsed.success) return jsonError("Invalid payload");
     const patch = parsed.data;
 
+    const before = await loadKey(user, Number(id));
+    if (patch.company_entity_id === null && before.company_entity_id !== null) {
+      return jsonError("Pick the casino this key is for");
+    }
+
     if (patch.company_entity_id != null) {
+      if (user.companyIds !== null && !user.companyIds.includes(patch.company_entity_id)) {
+        throw new AuthError(403, "That casino isn't one of yours");
+      }
       const [company] = await db
         .select({ type: entities.entity_type })
         .from(entities)
@@ -43,11 +64,6 @@ export async function PATCH(
         return jsonError("Scope must be a casino (company entity)");
       }
     }
-
-    const [before] = await db
-      .select()
-      .from(apiKeys)
-      .where(eq(apiKeys.key_id, Number(id)));
 
     const [updated] = await db
       .update(apiKeys)
@@ -74,12 +90,12 @@ export async function PATCH(
       });
     if (!updated) return jsonError("Key not found", 404);
 
-    const changes = before ? diffFields(before, patch) : [];
+    const changes = diffFields(before, patch);
     if (changes.length) {
       await logActivity({
         category: "api_key",
         action:
-          patch.status && patch.status !== before?.status
+          patch.status && patch.status !== before.status
             ? `api_key.${patch.status === "active" ? "reactivated" : "revoked"}`
             : "api_key.updated",
         summary: `API key "${updated.label}" — ${describeChanges(changes)}`,
@@ -107,25 +123,20 @@ export async function DELETE(
     const user = await requireUser();
     requireAdmin(user);
     const { id } = await params;
-    const [before] = await db
-      .select()
-      .from(apiKeys)
-      .where(eq(apiKeys.key_id, Number(id)));
+    const before = await loadKey(user, Number(id));
     await db.delete(apiKeys).where(eq(apiKeys.key_id, Number(id)));
 
-    if (before) {
-      await logActivity({
-        category: "api_key",
-        action: "api_key.deleted",
-        summary: `API key "${before.label}" deleted (${before.hint})`,
-        actor: user,
-        companyEntityId: before.company_entity_id,
-        targetType: "api_key",
-        targetId: before.key_id,
-        targetLabel: before.label,
-        context: { hint: before.hint },
-      });
-    }
+    await logActivity({
+      category: "api_key",
+      action: "api_key.deleted",
+      summary: `API key "${before.label}" deleted (${before.hint})`,
+      actor: user,
+      companyEntityId: before.company_entity_id,
+      targetType: "api_key",
+      targetId: before.key_id,
+      targetLabel: before.label,
+      context: { hint: before.hint },
+    });
 
     return Response.json({ ok: true });
   } catch (e) {

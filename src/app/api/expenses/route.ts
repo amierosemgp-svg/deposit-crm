@@ -47,14 +47,16 @@ export async function POST(request: Request) {
     }
     const body = parsed.data;
 
+    // Theirs to record means theirs to account for: a company they work for.
+    // Only an admin may leave it off, for an expense of the group as a whole.
+    if (
+      body.company_entity_id == null
+        ? !isAdmin
+        : user.companyIds !== null && !user.companyIds.includes(body.company_entity_id)
+    ) {
+      throw new AuthError(403, "Record the expense against one of your own companies");
+    }
     if (!isAdmin) {
-      // Theirs to record means theirs to account for: a company they work for.
-      if (
-        body.company_entity_id == null ||
-        (user.companyIds !== null && !user.companyIds.includes(body.company_entity_id))
-      ) {
-        throw new AuthError(403, "Record the expense against one of your own companies");
-      }
       // Cash out of a leader's own pocket is a settlement between them and the
       // business, which is the admin's book to keep.
       if (body.paid_from_cash_entity_id != null) {

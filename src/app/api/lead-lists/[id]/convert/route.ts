@@ -53,7 +53,7 @@ export async function POST(
       if (!company || company.entity_type !== "company") {
         throw new AuthError(422, "This list was distributed to a leader, not a company — convert under one of their companies.");
       }
-      if (user.role !== "super_admin" && !user.companyIds?.includes(company.entity_id)) {
+      if (user.companyIds !== null && !user.companyIds.includes(company.entity_id)) {
         throw new AuthError(403, "That company is outside your scope");
       }
 

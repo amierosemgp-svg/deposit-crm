@@ -1,8 +1,8 @@
 import { asc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { bankAccounts, entities, expenses, transactions } from "@/db/schema";
-import { AuthError, authErrorResponse, requireWriteUser } from "@/lib/auth";
+import { bankAccounts, entities, expenses, transactions, users } from "@/db/schema";
+import { AuthError, authErrorResponse, requireWriteUser, type AuthedUser } from "@/lib/auth";
 import { jsonError } from "@/lib/api-helpers";
 import { describeChanges, diffFields, logActivity } from "@/lib/activity-log";
 import { InsufficientBankBalanceError, moveBankBalance } from "@/lib/bank-balance";
@@ -27,6 +27,25 @@ const patchSchema = z
     message: "An expense is paid from a bank account or from cash, not both",
     path: ["paid_from_account_id"],
   });
+
+/**
+ * Is this row one of the caller's companies'? One with no casino is its
+ * group's: an admin's, when someone in their own organisation recorded it.
+ */
+async function mayTouch(
+  conn: Pick<typeof db, "select">,
+  user: AuthedUser,
+  row: typeof expenses.$inferSelect,
+): Promise<boolean> {
+  if (user.companyIds === null) return true;
+  if (row.company_entity_id !== null) return user.companyIds.includes(row.company_entity_id);
+  if (user.role !== "super_admin") return false;
+  const [recorder] = await conn
+    .select({ entity_id: users.entity_id })
+    .from(users)
+    .where(eq(users.user_id, row.recorded_by_user_id));
+  return !!recorder && !!user.ownedEntityIds?.includes(recorder.entity_id);
+}
 
 /**
  * PATCH /api/expenses/:id — correct any typed-in cell of an expense row.
@@ -77,13 +96,15 @@ export async function PATCH(
 
       // Scope, not authorship: the row has to sit in one of the caller's
       // companies, and so does wherever they move it to. Same rule POST uses.
-      const inScope = (companyId: number | null) =>
-        companyId != null && (user.companyIds === null || user.companyIds.includes(companyId));
-      if (!isAdmin && !inScope(row.company_entity_id)) {
+      if (!(await mayTouch(txn, user, row))) {
         throw new AuthError(403, "Expense is outside your company scope");
       }
       if (body.company_entity_id !== undefined && body.company_entity_id !== row.company_entity_id) {
-        if (!isAdmin && !inScope(body.company_entity_id)) {
+        if (
+          body.company_entity_id === null
+            ? !isAdmin
+            : user.companyIds !== null && !user.companyIds.includes(body.company_entity_id)
+        ) {
           throw new AuthError(403, "Record the expense against one of your own companies");
         }
         if (body.company_entity_id != null) {
@@ -261,7 +282,7 @@ export async function PATCH(
 /**
  * DELETE /api/expenses/:id — remove a mistaken entry, and put the money back.
  *
- * Admins delete anything. Anyone else may undo one they recorded themselves:
+ * Admins delete anything in their own group. Anyone else may undo one they recorded themselves:
  * they can enter expenses, so leaving them unable to fix a mistyped one would
  * just mean an admin doing it later from a worse description.
  */
@@ -274,15 +295,13 @@ export async function DELETE(
     const isAdmin = user.role === "super_admin";
     const { id } = await params;
 
-    if (!isAdmin) {
-      const [row] = await db
-        .select()
-        .from(expenses)
-        .where(eq(expenses.expense_id, Number(id)));
-      if (!row) return jsonError("Expense not found", 404);
-      if (row.recorded_by_user_id !== user.user_id) {
-        throw new AuthError(403, "Only the person who recorded it, or an admin, can remove it");
-      }
+    const [existing] = await db
+      .select()
+      .from(expenses)
+      .where(eq(expenses.expense_id, Number(id)));
+    if (!existing) return jsonError("Expense not found", 404);
+    if (isAdmin ? !(await mayTouch(db, user, existing)) : existing.recorded_by_user_id !== user.user_id) {
+      throw new AuthError(403, "Only the person who recorded it, or an admin, can remove it");
     }
 
     // Deleting an expense that was paid from an account puts the money back,

@@ -1,4 +1,4 @@
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { bonusPlans, entities } from "@/db/schema";
@@ -27,13 +27,21 @@ const planSchema = z
     path: ["period"],
   });
 
-/** GET /api/bonus-plans — the full catalogue, for the admin screen. */
+/** GET /api/bonus-plans — the shared plans and those of the casinos this user may see. */
 export async function GET() {
   try {
-    await requireUser();
+    const user = await requireUser();
     const plans = await db
       .select()
       .from(bonusPlans)
+      .where(
+        user.companyIds === null
+          ? undefined
+          : or(
+              isNull(bonusPlans.company_entity_id),
+              inArray(bonusPlans.company_entity_id, user.companyIds),
+            ),
+      )
       .orderBy(asc(bonusPlans.type), asc(bonusPlans.name));
     return Response.json({ bonusPlans: plans });
   } catch (e) {

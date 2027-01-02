@@ -555,6 +555,24 @@ export async function GET(request: Request) {
         ? db
             .select()
             .from(expenses)
+            // And those with no casino that their own group recorded.
+            .where(
+              user.companyIds === null
+                ? undefined
+                : or(
+                    inArray(expenses.company_entity_id, user.companyIds),
+                    and(
+                      isNull(expenses.company_entity_id),
+                      inArray(
+                        expenses.recorded_by_user_id,
+                        db
+                          .select({ id: users.user_id })
+                          .from(users)
+                          .where(inArray(users.entity_id, user.ownedEntityIds ?? [])),
+                      ),
+                    ),
+                  ),
+            )
             .orderBy(desc(expenses.expense_date))
             .limit(500)
         : user.companyIds?.length
@@ -570,7 +588,7 @@ export async function GET(request: Request) {
        * Claims — money a person put in that the company owes back. Scoped the
        * same way expenses are: a company's own book, never the group's.
        */
-      user.role === "super_admin"
+      user.companyIds === null
         ? db.select().from(claims).orderBy(desc(claims.occurred_at)).limit(500)
         : user.companyIds?.length
           ? db

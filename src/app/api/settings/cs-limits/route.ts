@@ -19,7 +19,7 @@ const schema = z.object({
  * PUT /api/settings/cs-limits — set one casino's CS limits: how far back its
  * CS desk sees, and how far back it may still edit.
  *
- * A leader sets their own casinos; the super admin any. One casino per call,
+ * A leader or a super admin sets their own casinos. One casino per call,
  * merged into the map in SQL, so two leaders saving at once never overwrite
  * each other's casinos.
  */
@@ -36,7 +36,7 @@ export async function PUT(request: Request) {
     if (!csEditFits(view_hours, edit_hours)) {
       return jsonError("CS can't edit further back than they can see — shorten the edit limit");
     }
-    if (user.role !== "super_admin" && !(user.companyIds ?? []).includes(company_id)) {
+    if (user.companyIds !== null && !user.companyIds.includes(company_id)) {
       throw new AuthError(403, "That casino isn't one of yours");
     }
     const [casino] = await db

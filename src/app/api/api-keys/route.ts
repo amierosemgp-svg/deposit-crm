@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { apiKeys, entities } from "@/db/schema";
@@ -30,7 +30,10 @@ const keyColumns = {
   created_at: apiKeys.created_at,
 };
 
-/** GET /api/api-keys — list keys (never returns the raw key, only the hint). */
+/**
+ * GET /api/api-keys — the keys of the admin's own casinos, and any older key
+ * with no casino, which reaches theirs too. Never the raw key, only the hint.
+ */
 export async function GET() {
   try {
     const user = await requireUser();
@@ -38,6 +41,14 @@ export async function GET() {
     const rows = await db
       .select(keyColumns)
       .from(apiKeys)
+      .where(
+        user.companyIds === null
+          ? undefined
+          : or(
+              isNull(apiKeys.company_entity_id),
+              inArray(apiKeys.company_entity_id, user.companyIds),
+            ),
+      )
       .orderBy(desc(apiKeys.created_at));
     return Response.json({ apiKeys: rows });
   } catch (e) {
@@ -46,8 +57,8 @@ export async function GET() {
 }
 
 const createSchema = z.object({
-  label: z.string().min(2).max(80),
-  company_entity_id: z.number().int().positive().nullable().optional(),
+  label: z.string({ error: "A label is required" }).min(2, "A label is required").max(80),
+  company_entity_id: z.number({ error: "Pick the casino this key is for" }).int().positive(),
   allowed_ips: z.array(z.string()).optional(),
   /** "support_read" mints a key for the read-only support API. */
   scope: z.enum(["bot", "support_read"]).default("bot"),
@@ -55,7 +66,8 @@ const createSchema = z.object({
 
 /**
  * POST /api/api-keys — mint a new key.
- * A company_entity_id scopes the key to that company; the generated key is
+ * Every key is held to one casino of the admin's own group: one with none
+ * would reach the other main company's casinos too. The generated key is
  * prefixed with its leader's code (e.g. "alpha_dbk_…") for identification.
  * Returns the plaintext key EXACTLY ONCE; only its hash is stored.
  */
@@ -64,34 +76,31 @@ export async function POST(request: Request) {
     const user = await requireUser();
     requireAdmin(user);
     const parsed = createSchema.safeParse(await request.json().catch(() => null));
-    if (!parsed.success) return jsonError("A label is required");
+    if (!parsed.success) return jsonError(parsed.error.issues[0]?.message ?? "Invalid payload");
     const { label, allowed_ips, company_entity_id, scope } = parsed.data;
 
-    // Resolve the scope + prefix from the company (and its leader parent).
-    let prefix = "";
-    let companyId: number | null = null;
-    if (company_entity_id != null) {
-      const [company] = await db
-        .select()
-        .from(entities)
-        .where(eq(entities.entity_id, company_entity_id));
-      if (!company || company.entity_type !== "company") {
-        return jsonError("Scope must be a company entity");
-      }
-      companyId = company.entity_id;
-      // Prefix from the parent leader's name; fall back to the company's.
-      let prefixName = company.name;
-      if (company.parent_entity_id != null) {
-        const [parent] = await db
-          .select()
-          .from(entities)
-          .where(eq(entities.entity_id, company.parent_entity_id));
-        if (parent) prefixName = parent.name;
-      }
-      prefix = `${slug(prefixName)}_`;
+    if (user.companyIds !== null && !user.companyIds.includes(company_entity_id)) {
+      throw new AuthError(403, "That casino isn't one of yours");
     }
 
-    const raw = `${prefix}${scope === "support_read" ? "sup" : "dbk"}_${randomBytes(24).toString("hex")}`;
+    // Resolve the prefix from the company's parent leader; fall back to its own.
+    const [company] = await db
+      .select()
+      .from(entities)
+      .where(eq(entities.entity_id, company_entity_id));
+    if (!company || company.entity_type !== "company") {
+      return jsonError("Scope must be a company entity");
+    }
+    let prefixName = company.name;
+    if (company.parent_entity_id != null) {
+      const [parent] = await db
+        .select()
+        .from(entities)
+        .where(eq(entities.entity_id, company.parent_entity_id));
+      if (parent) prefixName = parent.name;
+    }
+
+    const raw = `${slug(prefixName)}_${scope === "support_read" ? "sup" : "dbk"}_${randomBytes(24).toString("hex")}`;
     const [created] = await db
       .insert(apiKeys)
       .values({
@@ -99,7 +108,7 @@ export async function POST(request: Request) {
         hint: `${raw.slice(0, 12)}…${raw.slice(-4)}`,
         label,
         scope,
-        company_entity_id: companyId,
+        company_entity_id,
         allowed_ips: allowed_ips?.length ? allowed_ips : null,
       })
       .returning(keyColumns);

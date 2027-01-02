@@ -12,7 +12,7 @@ const schema = z.object({
 
 /**
  * POST /api/lead-lists/:id/distribute — hand the list to a company (or another
- * leader). The company's prefix + auto-increment counter live on this row; a
+ * leader) the caller also runs. The company's prefix + auto-increment counter live on this row; a
  * conversion from the list uses them. Idempotent per (list, target).
  */
 export async function POST(
@@ -31,7 +31,7 @@ export async function POST(
 
     const [list] = await db.select().from(leadLists).where(eq(leadLists.list_id, listId));
     if (!list) return jsonError("List not found", 404);
-    if (user.role !== "super_admin" && !user.ownedEntityIds?.includes(list.owner_leader_entity_id)) {
+    if (user.ownedEntityIds !== null && !user.ownedEntityIds.includes(list.owner_leader_entity_id)) {
       throw new AuthError(403, "That list is outside your scope");
     }
 
@@ -41,6 +41,9 @@ export async function POST(
       .where(eq(entities.entity_id, body.to_entity_id));
     if (!target || (target.entity_type !== "company" && target.entity_type !== "leader")) {
       return jsonError("Target must be a company or a leader");
+    }
+    if (user.ownedEntityIds !== null && !user.ownedEntityIds.includes(target.entity_id)) {
+      throw new AuthError(403, "That company or leader is outside your scope");
     }
 
     const [row] = await db

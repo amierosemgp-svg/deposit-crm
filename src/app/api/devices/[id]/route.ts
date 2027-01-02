@@ -13,8 +13,8 @@ const patchSchema = z.object({
 });
 
 /**
- * Who may act on a device: the super admin on any, a leader on their own
- * people's. A user cannot approve their own — the whole point of the list is
+ * Who may act on a device: a super admin on anyone's in their own group, a
+ * leader on their own people's. A user cannot approve their own — the whole point of the list is
  * that a machine nobody vouched for doesn't get in.
  */
 async function loadForAdmin(deviceId: number, me: Awaited<ReturnType<typeof requireWriteUser>>) {
@@ -29,7 +29,12 @@ async function loadForAdmin(deviceId: number, me: Awaited<ReturnType<typeof requ
     .where(eq(userDevices.device_id, deviceId));
   if (!row) throw new AuthError(404, "No such device");
 
-  if (me.role === "super_admin") return row;
+  if (
+    me.role === "super_admin" &&
+    (me.ownedEntityIds === null || me.ownedEntityIds.includes(row.owner_entity))
+  ) {
+    return row;
+  }
   if (
     me.role === "company_leader" &&
     me.ownedEntityIds?.includes(row.owner_entity) &&

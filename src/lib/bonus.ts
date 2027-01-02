@@ -374,19 +374,19 @@ export function canOverrideEligibility(role: string): boolean {
 /**
  * Who may own a plan.
  *
- * A super admin writes the house rules — including the global ones every
- * company gets. A leader may only create plans pinned to a company they own,
+ * A super admin writes the plans of their own group's casinos, and the shared
+ * ones (no casino), which both main companies use and either may edit. A leader may only create plans pinned to a company they own,
  * so one leader can't quietly change what another leader's CS agents hand out.
  */
 export async function assertPlanScope(
   user: AuthedUser,
   companyEntityId: number | null | undefined,
 ): Promise<void> {
-  if (user.role === "super_admin") return;
-  if (user.role !== "company_leader") {
+  if (user.role !== "super_admin" && user.role !== "company_leader") {
     throw new AuthError(403, "Only leaders and admins manage bonuses");
   }
   if (companyEntityId == null) {
+    if (user.role === "super_admin") return;
     throw new AuthError(
       403,
       "Only the super admin creates bonuses that apply to every company",

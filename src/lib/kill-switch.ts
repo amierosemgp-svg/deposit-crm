@@ -73,17 +73,51 @@ export const KILL_RESPONSE_BODY = {
 /**
  * Per-casino kill switches, by casino (company entity) id.
  *
- * The global switch above stops every casino at once. Most emergencies are one
+ * A group's switch below stops every casino in it at once. Most emergencies are one
  * casino's — its bot compromised, its desk's logins leaked — and stopping the
  * whole house for that was too blunt. A casino's switch refuses only the bot
  * keys held to that casino (keys are casino-scoped, see bot-auth) and signs
  * out only that casino's CS desk. Leaders and admins stay signed in: a leader
  * running several casinos is usually who pressed it.
  *
- * A full-access key (no casino) is stopped only by the global switch.
+ * A full-access key (no casino) is stopped only by a whole group's switch.
  */
 export const KILL_CASINOS_KEY = "kill_switch_casinos";
 export const CASINO_EPOCH_KEY = "session_epoch_casinos";
+
+/**
+ * A main company's own switch, by its entity id: what "All casinos" throws.
+ * It stops every bot key of that group's casinos and signs out everyone in the
+ * group, and leaves the other main company running. Nothing throws the global
+ * switch at the top of this file any more; it is still obeyed and released.
+ *
+ * A key with no casino reaches every group, so any group's stop stops it.
+ */
+export const KILL_GROUPS_KEY = "kill_switch_groups";
+export const GROUP_EPOCH_KEY = "session_epoch_groups";
+
+export async function getGroupKills(): Promise<Record<string, KillSwitchState>> {
+  const [row] = await db.select().from(settings).where(eq(settings.key, KILL_GROUPS_KEY));
+  return (row?.value as Record<string, KillSwitchState> | undefined) ?? {};
+}
+
+/** Sessions of a group minted before its epoch (ms) are dead. */
+export async function getGroupEpochs(): Promise<Record<string, number>> {
+  const [row] = await db.select().from(settings).where(eq(settings.key, GROUP_EPOCH_KEY));
+  return (row?.value as Record<string, number> | undefined) ?? {};
+}
+
+/** The main company at the top of this entity's tree. */
+export async function mainCompanyOf(entityId: number): Promise<number | null> {
+  const { rows } = await db.execute<{ id: number }>(sql`
+    WITH RECURSIVE up AS (
+      SELECT entity_id, parent_entity_id, entity_type FROM entities WHERE entity_id = ${entityId}
+      UNION
+      SELECT e.entity_id, e.parent_entity_id, e.entity_type
+        FROM entities e JOIN up ON e.entity_id = up.parent_entity_id)
+    SELECT entity_id AS id FROM up WHERE entity_type = 'main_company'`);
+  return rows[0]?.id ?? null;
+}
 
 export async function getCasinoKills(): Promise<Record<string, KillSwitchState>> {
   const [row] = await db.select().from(settings).where(eq(settings.key, KILL_CASINOS_KEY));

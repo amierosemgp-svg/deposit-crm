@@ -7,19 +7,23 @@ import { jsonError } from "@/lib/api-helpers";
 import { logActivity } from "@/lib/activity-log";
 import {
   CASINO_EPOCH_KEY,
+  GROUP_EPOCH_KEY,
   KILL_CASINOS_KEY,
+  KILL_GROUPS_KEY,
   KILL_SWITCH_KEY,
-  SESSION_EPOCH_KEY,
   getCasinoEpochs,
   getCasinoKills,
+  getGroupEpochs,
+  getGroupKills,
   getKillSwitch,
+  mainCompanyOf,
   setSetting,
   type KillSwitchState,
 } from "@/lib/kill-switch";
 
 /**
- * scope "all" is the global switch (admin only); a list of ids is those
- * casinos. Left out, it means "all" for the admin and the caller's own
+ * scope "all" is every casino of the admin's own main company (admin only); a
+ * list of ids is those casinos. Left out, it means "all" for the admin and the caller's own
  * casinos for everyone else — what the Ctrl+Alt+Delete shortcut sends.
  */
 const bodySchema = z.object({
@@ -27,10 +31,10 @@ const bodySchema = z.object({
   scope: z.union([z.literal("all"), z.array(z.number().int().positive()).min(1)]).optional(),
 });
 
-/** The casinos this user may kill or release: their own; every one for the admin. */
+/** The casinos this user may kill or release: their own. */
 async function casinoChoices(user: AuthedUser): Promise<{ id: number; name: string }[]> {
   const where =
-    user.role === "super_admin" || user.companyIds === null
+    user.companyIds === null
       ? eq(entities.entity_type, "company")
       : user.companyIds.length
         ? and(eq(entities.entity_type, "company"), inArray(entities.entity_id, user.companyIds))
@@ -43,18 +47,20 @@ async function casinoChoices(user: AuthedUser): Promise<{ id: number; name: stri
   return rows.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** GET /api/kill-switch — the global switch and the casinos this user may throw. */
+/** GET /api/kill-switch — their group's switch and the casinos this user may throw. */
 export async function GET() {
   try {
     // Any signed-in user may read the switch — it's the whole team's brake.
     const user = await requireUser();
-    const [global, kills, choices] = await Promise.all([
+    const [global, groups, group, kills, choices] = await Promise.all([
       getKillSwitch(),
+      getGroupKills(),
+      mainCompanyOf(user.entity_id),
       getCasinoKills(),
       casinoChoices(user),
     ]);
     return Response.json({
-      kill_switch: global,
+      kill_switch: global.active ? global : (groups[String(group)] ?? { active: false }),
       can_global: user.role === "super_admin",
       casinos: choices.map((c) => ({ ...c, ...(kills[String(c.id)] ?? { active: false }) })),
     });
@@ -66,11 +72,12 @@ export async function GET() {
 }
 
 /**
- * POST /api/kill-switch — throw or release a casino's switch, or the global one.
+ * POST /api/kill-switch — throw or release a casino's switch, or a whole group's.
  *
  * A casino's switch refuses that casino's bot keys with the wipe order and
- * signs out its CS desk. The global switch does that for every bot and every
- * session, the caller's included, and only the admin may throw it.
+ * signs out its CS desk. "All" does that for every bot and every session of the
+ * admin's own main company, the caller's included, and only an admin may throw
+ * it. The other main company keeps running.
  *
  * Anyone signed in may throw their own casino's switch — an emergency stop
  * nobody can reach is not an emergency stop. A leader with several casinos
@@ -88,30 +95,36 @@ export async function POST(request: Request) {
 
     if (scope === "all") {
       if (!isAdmin) return jsonError("Only the admin can stop every casino at once", 403);
+      const group = await mainCompanyOf(user.entity_id);
+      if (group === null) return jsonError("Main company not found", 422);
+      const groups = await getGroupKills();
       if (action === "activate") {
         const next: KillSwitchState = { active: true, activated_at: nowIso, activated_by: user.username };
-        await setSetting(KILL_SWITCH_KEY, next);
-        // One-way bump: every session minted before this instant is dead.
-        await setSetting(SESSION_EPOCH_KEY, Date.now());
+        await setSetting(KILL_GROUPS_KEY, { ...groups, [group]: next });
+        // One-way bump: every session of the group minted before this is dead.
+        await setSetting(GROUP_EPOCH_KEY, { ...(await getGroupEpochs()), [group]: Date.now() });
         await logActivity({
           category: "settings",
           action: "kill_switch.activated",
-          summary: `EMERGENCY KILL SWITCH (all casinos) activated by ${user.username} — bot API closed with wipe order, all sessions signed out`,
+          summary: `EMERGENCY KILL SWITCH (all casinos of their group) activated by ${user.username} — its bots get the wipe order, its sessions are signed out`,
           actor: user,
         });
         return Response.json({ kill_switch: next, signed_out: true });
       }
       const next: KillSwitchState = {
-        ...(await getKillSwitch()),
+        ...groups[group],
         active: false,
         released_at: nowIso,
         released_by: user.username,
       };
-      await setSetting(KILL_SWITCH_KEY, next);
+      await setSetting(KILL_GROUPS_KEY, { ...groups, [group]: next });
+      // One thrown before groups had their own switch still holds everyone.
+      const global = await getKillSwitch();
+      if (global.active) await setSetting(KILL_SWITCH_KEY, { ...global, ...next });
       await logActivity({
         category: "settings",
         action: "kill_switch.released",
-        summary: `Kill switch (all casinos) released by ${user.username} — bot API re-opened`,
+        summary: `Kill switch (all casinos of their group) released by ${user.username} — its bots may reconnect`,
         actor: user,
       });
       return Response.json({ kill_switch: next });

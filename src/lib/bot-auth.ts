@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { apiKeys } from "@/db/schema";
-import { KILL_RESPONSE_BODY, getCasinoKills, getKillSwitch } from "@/lib/kill-switch";
+import {
+  KILL_RESPONSE_BODY,
+  getCasinoKills,
+  getGroupKills,
+  getKillSwitch,
+  mainCompanyOf,
+} from "@/lib/kill-switch";
 
 export type BotAuthResult =
   | {
@@ -30,7 +36,7 @@ export async function requireApiKey(
   // Emergency kill switch: the whole bot API answers with the wipe order —
   // even to valid keys — so every agent learns to stop and self-clean on its
   // very next poll, whatever endpoint that happens to be.
-  const kill = await getKillSwitch();
+  const [kill, groups] = await Promise.all([getKillSwitch(), getGroupKills()]);
   if (kill.active) {
     return {
       ok: false,
@@ -90,8 +96,21 @@ export async function requireApiKey(
     }
   }
 
+  // The switch for every casino of a main company: the same wipe order, for
+  // that group's keys. A key with no casino reaches them too, so it stops.
+  const stopped = Object.entries(groups).filter(([, g]) => g.active);
+  if (stopped.length) {
+    const group = key.company_entity_id === null ? null : await mainCompanyOf(key.company_entity_id);
+    if (group === null || stopped.some(([id]) => id === String(group))) {
+      return {
+        ok: false,
+        response: Response.json(KILL_RESPONSE_BODY, { status: 410 }),
+      };
+    }
+  }
+
   // This key's casino has its own switch thrown: the same wipe order, for
-  // this casino's agents only. A full-access key answers to the global one.
+  // this casino's agents only.
   if (key.company_entity_id != null) {
     const casino = (await getCasinoKills())[String(key.company_entity_id)];
     if (casino?.active) {

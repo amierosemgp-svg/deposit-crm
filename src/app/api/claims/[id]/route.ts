@@ -63,7 +63,6 @@ export async function PATCH(
 ) {
   try {
     const user = await requireWriteUser();
-    const isAdmin = user.role === "super_admin";
     const { id } = await params;
     const claimId = Number(id);
     if (!Number.isInteger(claimId)) return jsonError("Bad claim id");
@@ -74,7 +73,7 @@ export async function PATCH(
     }
     const body = parsed.data;
     const inMyCompanies = (entityId: number) =>
-      isAdmin || user.companyIds === null || user.companyIds.includes(entityId);
+      user.companyIds === null || user.companyIds.includes(entityId);
 
     const result = await db.transaction(async (txn) => {
       const [existing] = await txn
@@ -284,7 +283,10 @@ export async function DELETE(
 
     const [existing] = await db.select().from(claims).where(eq(claims.claim_id, Number(id)));
     if (!existing) return jsonError("Claim not found", 404);
-    if (!isAdmin && existing.recorded_by_user_id !== user.user_id) {
+    const mine = isAdmin
+      ? user.companyIds === null || user.companyIds.includes(existing.entity_id)
+      : existing.recorded_by_user_id === user.user_id;
+    if (!mine) {
       throw new AuthError(403, "Only the person who recorded it, or an admin, can remove it");
     }
     if (existing.status === "settled") {

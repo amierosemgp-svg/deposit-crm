@@ -724,8 +724,8 @@ function KeysTab() {
 }
 
 /**
- * The casino a key belongs to: "all" for full access, or a company entity id.
- * One picker for both creating a key and re-scoping one already handed out.
+ * The casino a key belongs to, as a company entity id. Empty until one is
+ * picked, and on an older key that has none. One picker for both creating a key and re-scoping one already handed out.
  */
 function ScopeSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const companies = useStore((s) => s.companies)();
@@ -737,21 +737,15 @@ function ScopeSelect({ value, onChange }: { value: string; onChange: (v: string)
       <Select
         value={value || null}
         onValueChange={(v) => onChange(v ?? "")}
-        items={[
-          { value: "all", label: "Full access (all casinos)" },
-          ...companies.map((c) => ({
-            value: String(c.company_id),
-            label: c.company_name,
-          })),
-        ]}
+        items={companies.map((c) => ({
+          value: String(c.company_id),
+          label: c.company_name,
+        }))}
       >
         <SelectTrigger className="h-9 w-full cursor-pointer">
           <SelectValue placeholder="Pick a casino" />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="all" className="cursor-pointer">
-            Full access (all casinos)
-          </SelectItem>
           {companies.map((c) => (
             <SelectItem key={c.company_id} value={String(c.company_id)} className="cursor-pointer">
               {c.company_name}
@@ -781,14 +775,14 @@ function EditScopeModal({ apiKey, onClose }: { apiKey: ApiKeyRow | null; onClose
 function EditScopeForm({ apiKey, onClose }: { apiKey: ApiKeyRow; onClose: () => void }) {
   const updateApiKey = useStore((s) => s.updateApiKey);
   const [scope, setScope] = useState(
-    apiKey.company_entity_id != null ? String(apiKey.company_entity_id) : "all",
+    apiKey.company_entity_id != null ? String(apiKey.company_entity_id) : "",
   );
   const [busy, setBusy] = useState(false);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
-    const r = await updateApiKey(apiKey.key_id, { company_entity_id: scope === "all" ? null : Number(scope) });
+    const r = await updateApiKey(apiKey.key_id, { company_entity_id: Number(scope) });
     setBusy(false);
     if (!r.ok) return toast.error(r.error ?? "Failed to update scope");
     toast.success("Scope updated");
@@ -875,9 +869,7 @@ function CreateKeyModal({
 }: { open: boolean; onOpenChange: (o: boolean) => void; onCreated: (key: string) => void }) {
   const createApiKey = useStore((s) => s.createApiKey);
   const [label, setLabel] = useState("");
-  // No default: a key reaches every company unless one is picked, so the
-  // choice has to be made on purpose ("Agent bot" went out full-access because
-  // the box started there).
+  // No default: which casino a key reaches has to be picked on purpose.
   const [scope, setScope] = useState("");
   const [ips, setIps] = useState("");
   const [busy, setBusy] = useState(false);
@@ -890,7 +882,7 @@ function CreateKeyModal({
     const allowed = ips.split(",").map((s) => s.trim()).filter(Boolean);
     const r = await createApiKey({
       label,
-      company_entity_id: scope === "all" ? null : Number(scope),
+      company_entity_id: Number(scope),
       allowed_ips: allowed.length ? allowed : undefined,
     });
     setBusy(false);

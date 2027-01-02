@@ -104,6 +104,8 @@ try {
     lane(...sheets(credit, "Free Credit,Game Transfer"), ["first save", "first-save.mjs", credit.id]),
     lane(...sheets(desk, "Clear Bank,Leader Transfer,Expenses,Claims")),
   ]);
+  // Alone and last: it signs out a whole group.
+  results.push(await run("admins stay in their own main company", "admin-scope.mjs"));
   passed = results.every(Boolean);
 } finally {
   clean();

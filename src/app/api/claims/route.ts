@@ -28,7 +28,6 @@ const createSchema = z.object({
 export async function POST(request: Request) {
   try {
     const user = await requireWriteUser();
-    const isAdmin = user.role === "super_admin";
     const parsed = createSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
       return jsonError("Invalid payload: " + parsed.error.issues[0]?.message);
@@ -44,7 +43,7 @@ export async function POST(request: Request) {
     if (company.entity_type !== "company") {
       return jsonError(`Entity ${body.entity_id} is not a company`);
     }
-    if (!isAdmin && user.companyIds !== null && !user.companyIds.includes(body.entity_id)) {
+    if (user.companyIds !== null && !user.companyIds.includes(body.entity_id)) {
       throw new AuthError(403, "Record the claim against one of your own companies");
     }
 
